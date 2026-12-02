@@ -49,6 +49,17 @@ class Settings(BaseSettings):
     default_persona: str = Field(default="general", alias="DEFAULT_PERSONA")
     show_thinking: bool = Field(default=True, alias="SHOW_THINKING")
 
+    # کنترل دسترسی
+    # شناسه‌های عددی کاربران مجاز، جداشده با کاما. خالی = ربات برای همه باز است.
+    allowed_user_ids: str = Field(default="", alias="ALLOWED_USER_IDS")
+    # شناسه‌های عددی چت‌های مجاز (مثلاً یک گروه مشخص)؛ همه اعضای این چت‌ها مجازند
+    allowed_chat_ids: str = Field(default="", alias="ALLOWED_CHAT_IDS")
+    # مالک(ان) ربات؛ /model و پرامپت سفارشی /persona فقط برای آن‌ها فعال است.
+    # اگر خالی باشد، اعضای ALLOWED_USER_IDS مالک در نظر گرفته می‌شوند.
+    owner_user_ids: str = Field(default="", alias="OWNER_USER_IDS")
+    # سقف پیام‌های هر کاربر در روز (صفر = بدون محدودیت)
+    daily_message_limit: int = Field(default=0, ge=0, alias="DAILY_MESSAGE_LIMIT")
+
     # پوشه وضعیت‌ها
     state_dir: str = Field(default=".state", alias="STATE_DIR")
 

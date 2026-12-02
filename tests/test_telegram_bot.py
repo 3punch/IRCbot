@@ -56,10 +56,14 @@ async def test_cmd_start(sample_settings, memory_manager):
 
 @pytest.mark.asyncio
 async def test_cmd_persona_custom(sample_settings, memory_manager):
-    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"owner_user_ids": "1234"}),
+        memory=memory_manager,
+    )
     chat_id = 1234
     update = MagicMock()
     update.effective_chat.id = chat_id
+    update.effective_user.id = 1234
     mock_bot = AsyncMock()
     update.get_bot.return_value = mock_bot
     context = MagicMock()
@@ -306,3 +310,153 @@ async def test_send_message_retries_after_flood_control(
     # اولین ارسال با محدودیت نرخ رد شد و پس از صبر، ارسال دوباره انجام شد
     assert mock_bot.send_message.call_count == 2
     assert waits and waits[0] == pytest.approx(2.5)
+
+
+def _private_update(chat_id: int, user_id: int, message_id: int, text: str):
+    """ساخت آپدیت سادهٔ چت خصوصی به همراه ربات ماک."""
+    update = MagicMock()
+    update.effective_chat.id = chat_id
+    update.effective_chat.type = "private"
+    update.effective_user.id = user_id
+    update.message.message_id = message_id
+    update.message.text = text
+    mock_bot = AsyncMock()
+    mock_bot.username = "testbot"
+    mock_bot.id = 9999
+    placeholder = MagicMock()
+    placeholder.message_id = message_id + 100
+    mock_bot.send_message.return_value = placeholder
+    update.get_bot.return_value = mock_bot
+    return update, mock_bot
+
+
+@pytest.mark.asyncio
+async def test_guard_access_blocks_unknown_user(sample_settings, memory_manager):
+    from telegram.ext import ApplicationHandlerStop
+
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"allowed_user_ids": "111"}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=555, user_id=222, message_id=1, text="سلام")
+
+    with pytest.raises(ApplicationHandlerStop):
+        await bot._guard_access(update, MagicMock())
+
+    assert "مجاز نیست" in mock_bot.send_message.call_args[1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_guard_access_allows_listed_user(sample_settings, memory_manager):
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"allowed_user_ids": "111"}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=555, user_id=111, message_id=1, text="سلام")
+
+    await bot._guard_access(update, MagicMock())
+
+    mock_bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_model_command_is_owner_only(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"owner_user_ids": "111"}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=1234, user_id=222, message_id=1, text="/model")
+
+    with patch(
+        "src.telegram_bot.get_available_models", new=AsyncMock(return_value=["m"])
+    ) as models:
+        await bot.cmd_model(update, MagicMock())
+
+    models.assert_not_called()
+    assert "فقط برای مالک" in mock_bot.send_message.call_args[1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_model_command_allows_owner(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"owner_user_ids": "1234"}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=1234, user_id=1234, message_id=1, text="/model")
+
+    with patch(
+        "src.telegram_bot.get_available_models",
+        new=AsyncMock(return_value=["qwen2.5:14b"]),
+    ):
+        await bot.cmd_model(update, MagicMock())
+
+    text = mock_bot.send_message.call_args[1]["text"]
+    assert "qwen2.5:14b" in text
+    assert "فقط برای مالک" not in text
+
+
+@pytest.mark.asyncio
+async def test_custom_persona_is_owner_only(sample_settings, memory_manager):
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"owner_user_ids": "111"}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=1234, user_id=222, message_id=1, text="/persona")
+    context = MagicMock()
+    context.args = ["شما", "ربات", "طنزپرداز", "هستید"]
+
+    await bot.cmd_persona(update, context)
+
+    assert memory_manager.get_or_create_session(1234).custom_system_prompt is None
+    assert "فقط برای مالک" in mock_bot.send_message.call_args[1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_model_callback_is_owner_only(sample_settings, memory_manager):
+    from src.telegram_bot import OWNER_ONLY_MESSAGE
+
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"owner_user_ids": "111"}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=1234, user_id=222, message_id=1, text="")
+    query = AsyncMock()
+    query.data = "set_model:llama3.3:70b"
+    query.get_bot = MagicMock(return_value=mock_bot)
+    update.callback_query = query
+
+    await bot.handle_callback(update, MagicMock())
+
+    query.answer.assert_awaited_once_with(OWNER_ONLY_MESSAGE, show_alert=True)
+    mock_bot.edit_message_text.assert_not_called()
+    assert memory_manager.get_model(1234, "default") == "default"
+
+
+@pytest.mark.asyncio
+async def test_daily_quota_blocks_extra_messages(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"daily_message_limit": 1}),
+        memory=memory_manager,
+    )
+    context = MagicMock()
+
+    async def fake_stream(**kwargs):
+        yield "پاسخ"
+
+    first, _ = _private_update(chat_id=909, user_id=707, message_id=1, text="اول")
+    second, second_bot = _private_update(chat_id=909, user_id=707, message_id=2, text="دوم")
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream()):
+        await bot.handle_text_message(first, context)
+        await bot.handle_text_message(second, context)
+
+    # پیام اول به مدل رفت و دومی به‌خاطر سهمیه رد شد (حافظه دست‌نخورده ماند)
+    assert memory_manager.get_stats(909)["messages_count"] == 2
+    second_bot.edit_message_text.assert_not_called()
+    assert "سهمیهٔ روزانه" in second_bot.send_message.call_args[1]["text"]

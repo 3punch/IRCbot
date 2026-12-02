@@ -21,13 +21,16 @@ from telegram.error import BadRequest, RetryAfter
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
+from src.access import AccessPolicy, DailyQuota
 from src.config import Settings
 from src.formatter import MAX_CHUNK_SIZE, format_response_with_thinking, split_message
 from src.llm import (
@@ -47,6 +50,10 @@ log = logging.getLogger("bot.telegram")
 
 # فاصلهٔ ایمنی اضافه بر زمان اعلام‌شدهٔ تلگرام هنگام محدودیت نرخ
 RETRY_AFTER_MARGIN = 0.5
+
+# پیام‌های کنترل دسترسی
+ACCESS_DENIED_MESSAGE = "⛔ دسترسی شما به این ربات مجاز نیست."
+OWNER_ONLY_MESSAGE = "⛔ این بخش فقط برای مالک ربات در دسترس است."
 
 
 def _retry_after_seconds(exc: RetryAfter) -> float:
@@ -69,6 +76,19 @@ class TelegramLLMBot:
         self.app: Application | None = None
         # هر چت قفل خودش را دارد تا پیام‌های هم‌زمان چند فراخوانی موازی مدل نسازند
         self._chat_locks: dict[int, asyncio.Lock] = {}
+        # allowlist کاربران/چت‌ها، مالک ربات و سهمیهٔ روزانهٔ هر کاربر
+        self.access = AccessPolicy.from_settings(settings)
+        self.quota = DailyQuota(limit=settings.daily_message_limit)
+
+        if not self.access.restricted:
+            log.warning(
+                "ALLOWED_USER_IDS/ALLOWED_CHAT_IDS خالی است؛ ربات برای همهٔ کاربران باز است."
+            )
+        elif not self.access.owner_user_ids:
+            log.warning(
+                "هیچ مالکی تعیین نشده است؛ /model و پرامپت سفارشی /persona "
+                "برای هیچ کاربری فعال نخواهد بود."
+            )
 
     def _lock_for(self, chat_id: int) -> asyncio.Lock:
         """قفل مخصوص هر چت؛ تا پایان پاسخ پیام قبلی، پیام بعدی همان چت صبر می‌کند."""
@@ -143,6 +163,9 @@ class TelegramLLMBot:
             .build()
         )
 
+        # گروه -۱ پیش از همهٔ هندلرها اجرا می‌شود تا کاربر/چت غیرمجاز کاملاً بلاک شود
+        app.add_handler(TypeHandler(Update, self._guard_access), group=-1)
+
         # ثبت دستورات
         app.add_handler(CommandHandler("start", self.cmd_start))
         app.add_handler(CommandHandler("help", self.cmd_help))
@@ -159,6 +182,33 @@ class TelegramLLMBot:
 
         self.app = app
         return app
+
+    # ---------------------------------------------------------------- کنترل دسترسی
+
+    async def _guard_access(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """رد کردن کاربران/چت‌های خارج از allowlist پیش از رسیدن به هر هندلری."""
+        chat = update.effective_chat
+        if chat is None:
+            return
+
+        user = update.effective_user
+        user_id = user.id if user else None
+        if self.access.is_allowed(user_id, chat.id):
+            return
+
+        log.warning("دسترسی رد شد: کاربر %s در چت %s", user_id, chat.id)
+        # در گروه‌ها سکوت می‌کنیم تا ربات به پیام‌های بی‌ربط هم پاسخ/اخطار ندهد
+        if chat.type == constants.ChatType.PRIVATE:
+            await self._send_safe_message(update, ACCESS_DENIED_MESSAGE)
+        raise ApplicationHandlerStop
+
+    async def _require_owner(self, update: Update) -> bool:
+        """اگر کاربر مالک نباشد، پیام «فقط مالک» می‌فرستد و False برمی‌گرداند."""
+        user = update.effective_user
+        if self.access.is_owner(user.id if user else None):
+            return True
+        await self._send_safe_message(update, OWNER_ONLY_MESSAGE)
+        return False
 
     # ---------------------------------------------------------------- دستورات
 
@@ -205,6 +255,7 @@ class TelegramLLMBot:
             "• `/new` یا `/clear` یا `/reset` : پاک‌سازی تاریخچه گفتگو و آغاز موضوع جدید\n"
             "• `/model` : مشاهده یا تغییر مدل زبانی فعال\n"
             "• `/persona` : تغییر سبک پاسخگویی (برنامه‌نویس، علمی، ادبی، و...)\n"
+            "• `/persona متن دلخواه` و `/model` : فقط برای مالک ربات 👑\n"
             "• `/history` : مشاهده تعداد پیام‌ها و آمار گفتگوی فعلی\n"
             "• `/help` : نمایش همین راهنما\n\n"
             "💡 **نکات کاربردی:**\n"
@@ -222,7 +273,10 @@ class TelegramLLMBot:
         await self._send_safe_message(update, text)
 
     async def cmd_model(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """نمایش و تغییر مدل فعال."""
+        """نمایش و تغییر مدل فعال (فقط مالک)."""
+        if not await self._require_owner(update):
+            return
+
         chat_id = update.effective_chat.id
         current_model = self.memory.get_model(chat_id, self.settings.model_name)
 
@@ -261,8 +315,10 @@ class TelegramLLMBot:
         """انتخاب شخصیت و سبک پاسخگویی."""
         chat_id = update.effective_chat.id
 
-        # بررسی آرگومان‌های سفارشی: مثلاً /persona custom متن دلخواه
+        # بررسی آرگومان‌های سفارشی: مثلاً /persona custom متن دلخواه (فقط مالک)
         if context.args and len(context.args) > 0:
+            if not await self._require_owner(update):
+                return
             custom_text = " ".join(context.args)
             self.memory.set_custom_prompt(chat_id, custom_text)
             await self._send_safe_message(
@@ -318,9 +374,17 @@ class TelegramLLMBot:
         if not query:
             return
 
-        await query.answer()
         data = query.data or ""
         chat_id = update.effective_chat.id
+
+        # تغییر مدل از دکمه‌های شیشه‌ای هم فقط برای مالک مجاز است
+        if data.startswith("set_model:") or data == "reset_model_default":
+            user = update.effective_user
+            if not self.access.is_owner(user.id if user else None):
+                await query.answer(OWNER_ONLY_MESSAGE, show_alert=True)
+                return
+
+        await query.answer()
 
         if data == "btn_new_chat":
             self.memory.clear(chat_id)
@@ -363,6 +427,8 @@ class TelegramLLMBot:
 
         chat = update.effective_chat
         chat_id = chat.id
+        user = update.effective_user
+        user_id = user.id if user else None
         raw_text = update.message.text.strip()
         if not raw_text:
             return
@@ -413,6 +479,18 @@ class TelegramLLMBot:
                     return
         else:
             user_text = raw_text
+
+        # سهمیهٔ روزانه: هر پیام واقعی که به مدل می‌رود یک واحد مصرف می‌کند
+        if not self.quota.try_consume(user_id):
+            log.info("سهمیهٔ روزانهٔ کاربر %s تمام شد (چت %s).", user_id, chat_id)
+            await self._send_safe_message(
+                update,
+                "⛔ **سهمیهٔ روزانهٔ شما به پایان رسید.**\n"
+                f"حداکثر {self.settings.daily_message_limit} پیام در روز مجاز است؛ "
+                "فردا دوباره تلاش کنید.",
+                reply_to_message_id=update.message.message_id if is_group else None,
+            )
+            return
 
         # پیام‌های هم‌زمان یک چت پشت سر هم پردازش می‌شوند تا چند فراخوانی موازی مدل
         # ساخته نشود و ترتیب پرسش/پاسخ در حافظه به‌هم نریزد

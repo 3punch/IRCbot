@@ -7,12 +7,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import zlib
 
 from src.config import Settings
 from src.llm import chat_generate
 from src.memory import MemoryManager
 
 log = logging.getLogger("bot.irc")
+
+# پیام‌های خالی که مدل نباید بدون متن دریافت کند
+EMPTY_QUERY_REPLY = "بله؟ در خدمتم، سوالت را بنویس."
 
 
 class IRCClient:
@@ -24,6 +29,15 @@ class IRCClient:
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
         self._running = False
+
+    @staticmethod
+    def _chat_id_for(nick: str) -> int:
+        """شناسه چت پایدار برای یک نام کاربری IRC.
+
+        هش داخلی پایتون بین اجراهای مختلف فرآیند تصادفی است، بنابراین با ذخیره‌ی
+        حافظه روی دیسک جواب نمی‌داد (با هر بار راه‌اندازی مجدد، تاریخچه گم می‌شد).
+        """
+        return zlib.crc32(nick.lower().encode("utf-8"))
 
     async def connect_and_run(self) -> None:
         """اتصال به سرور IRC، ورود به کانال و شنود پیام‌ها."""
@@ -91,53 +105,81 @@ class IRCClient:
 
         # پاسخ به PING سرور IRC
         if line.startswith("PING"):
-            server_token = line.split(" ", 1)[1]
-            await self._send(f"PONG {server_token}")
+            server_token = line.split(" ", 1)[1] if " " in line else ""
+            if server_token:
+                await self._send(f"PONG {server_token}")
             return
 
-        parts = line.split(" ")
-        if len(parts) >= 4 and parts[1] == "PRIVMSG":
-            sender = parts[0].split("!")[0].lstrip(":")
-            target = parts[2]
-            msg_text = " ".join(parts[3:])[1:].strip()
+        # قالب پیام سرور: :<prefix> PRIVMSG <target> :<text>
+        if not line.startswith(":"):
+            return
 
-            nick = self.settings.irc_nickname
-            is_pm = target == nick
-            is_mentioned = msg_text.startswith(nick)
+        prefix, _, rest = line[1:].partition(" ")
+        head, _, msg_text = rest.partition(" :")
+        params = head.split()
+        if len(params) < 2 or params[0] != "PRIVMSG":
+            return
 
-            if is_pm or is_mentioned:
-                clean_query = msg_text
-                if is_mentioned:
-                    clean_query = msg_text[len(nick) :].lstrip(": ,").strip()
+        sender = prefix.split("!", 1)[0]
+        target = params[1]
+        msg_text = msg_text.strip()
 
-                reply_target = sender if is_pm else target
-                # استفاده از هش نام کاربر به عنوان شناسه چت
-                chat_id = hash(f"irc_{sender}")
+        nick = self.settings.irc_nickname
 
-                # مدیریت دستور ریست
-                if clean_query.lower() in ("!new", "!reset", "!clear"):
-                    self.memory.clear(chat_id)
-                    await self.send_privmsg(reply_target, f"{sender}: حافظه مکالمه پاک شد.")
-                    return
+        # پیام‌های خودمان را پردازش نکن (جلوگیری از حلقه پاسخ بی‌پایان)
+        if sender.lower() == nick.lower():
+            return
 
-                # ذخیره و دریافت پاسخ LLM
-                self.memory.add_user_message(chat_id, clean_query)
-                messages = self.memory.get_messages_for_llm(chat_id)
+        is_pm = target.lower() == nick.lower()
+        # ذکر نام باید دقیقاً نام ربات باشد، نه ابتدای یک نام طولانی‌تر
+        mention = re.match(rf"@?{re.escape(nick)}(?=[\s:,!?]|$)", msg_text, re.IGNORECASE)
+        is_mentioned = mention is not None
 
-                try:
-                    answer, _, _ = await chat_generate(
-                        host=self.settings.ollama_host,
-                        model=self.settings.model_name,
-                        messages=messages,
-                        temperature=self.settings.temperature,
-                        max_tokens=self.settings.max_tokens,
-                        num_ctx=self.settings.num_ctx,
-                        timeout=self.settings.llm_timeout,
-                    )
-                    self.memory.add_assistant_message(chat_id, answer)
-                    await self.send_privmsg(reply_target, f"{sender}: {answer}")
-                except Exception as exc:
-                    await self.send_privmsg(reply_target, f"{sender}: خطا در مدل - {exc}")
+        if not (is_pm or is_mentioned):
+            return
+
+        clean_query = msg_text
+        if is_mentioned:
+            clean_query = msg_text[mention.end() :].lstrip(": ,").strip()
+
+        reply_target = sender if is_pm else target
+        # استفاده از شناسه پایدار نام کاربر به عنوان شناسه چت
+        chat_id = self._chat_id_for(sender)
+
+        # مدیریت دستور ریست
+        if clean_query.lower() in ("!new", "!reset", "!clear"):
+            self.memory.clear(chat_id)
+            await self.send_privmsg(reply_target, f"{sender}: حافظه مکالمه پاک شد.")
+            return
+
+        # ذکر بدون متن (مثلاً فقط «IRCAIBot:») نباید به مدل فرستاده شود
+        if not clean_query:
+            await self.send_privmsg(reply_target, f"{sender}: {EMPTY_QUERY_REPLY}")
+            return
+
+        # ذخیره و دریافت پاسخ LLM
+        self.memory.add_user_message(chat_id, clean_query)
+        messages = self.memory.get_messages_for_llm(chat_id)
+
+        try:
+            answer, _, _ = await chat_generate(
+                host=self.settings.ollama_host,
+                model=self.memory.get_model(chat_id, self.settings.model_name),
+                messages=messages,
+                temperature=self.settings.temperature,
+                top_p=self.settings.top_p,
+                max_tokens=self.settings.max_tokens,
+                num_ctx=self.settings.num_ctx,
+                timeout=self.settings.llm_timeout,
+                keep_alive=self.settings.ollama_keep_alive,
+                api_key=self.settings.api_key,
+                api_base_url=self.settings.api_base_url,
+                api_model=self.settings.api_model,
+            )
+            self.memory.add_assistant_message(chat_id, answer)
+            await self.send_privmsg(reply_target, f"{sender}: {answer}")
+        except Exception as exc:
+            await self.send_privmsg(reply_target, f"{sender}: خطا در مدل - {exc}")
 
     async def close(self) -> None:
         self._running = False

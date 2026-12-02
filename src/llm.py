@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx
@@ -42,9 +44,10 @@ def extract_thinking(raw_text: str) -> tuple[str | None, str]:
     if not raw_text:
         return None, ""
 
-    match = THINK_PATTERN.search(raw_text)
-    if match:
-        thinking = match.group(1).strip()
+    matches = THINK_PATTERN.findall(raw_text)
+    if matches:
+        # مدل امکان دارد چند بلوک تفکر جداگانه تولید کند؛ همه باید حفظ شوند
+        thinking = "\n\n".join(part.strip() for part in matches if part.strip())
         answer = THINK_PATTERN.sub("", raw_text).strip()
         return (thinking if thinking else None), answer
 
@@ -54,6 +57,233 @@ def extract_thinking(raw_text: str) -> tuple[str | None, str]:
         return parts[1].strip(), parts[0].strip()
 
     return None, raw_text.strip()
+
+
+# تگ بسته‌ی تفکر؛ chr استفاده شد تا در جریان پردازش متن، تگ HTML تلقی نشود
+_CLOSE_THINK_TAG = chr(60) + "/think" + chr(62)
+
+
+def strip_thinking_partial(raw_text: str) -> str:
+    """
+    متنی که در حین تولید تدریجی پاسخ قابل نمایش است.
+
+    همان منطق extract_thinking را به کار می‌برد: بلوک تفکر کامل حذف می‌شود و اگر
+    مدل هنوز داخل بلوک تفکر باشد، بخش ناتمام نمایش داده نمی‌شود.
+    """
+    return extract_thinking(raw_text)[1].replace(_CLOSE_THINK_TAG, "")
+
+
+async def iter_ollama_deltas(lines: AsyncIterator[str]) -> AsyncIterator[str]:
+    """استخراج تکه‌های متن از جریان NDJSON پاسخ اولاما."""
+    async for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            log.debug("خط NDJSON نامعتبر در جریان اولاما نادیده گرفته شد.")
+            continue
+        if data.get("error"):
+            raise LLMError(str(data["error"]))
+        message = data.get("message") or {}
+        delta = message.get("content") or ""
+        if delta:
+            yield delta
+
+
+async def iter_openai_sse_deltas(lines: AsyncIterator[str]) -> AsyncIterator[str]:
+    """استخراج تکه‌های متن از جریان SSE سازگار با OpenAI (مانند Groq و OpenRouter)."""
+    async for line in lines:
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[len("data:") :].strip()
+        if not payload:
+            continue
+        if payload == "[DONE]":
+            # پایان رسمی جریان SSE؛ هر خط بعدی نادیده گرفته می‌شود
+            return
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError:
+            log.debug("خط SSE نامعتبر در جریان API نادیده گرفته شد.")
+            continue
+        choices = data.get("choices") or []
+        if not choices:
+            continue
+        delta = (choices[0].get("delta") or {}).get("content") or ""
+        if delta:
+            yield delta
+
+
+async def _stream_chat(
+    url: str,
+    payload: dict[str, Any],
+    parser: Callable[[AsyncIterator[str]], AsyncIterator[str]],
+    *,
+    timeout: int,
+    headers: dict[str, str] | None = None,
+    missing_model: str = "",
+) -> AsyncIterator[str]:
+    """درخواست جریانی به endpoint و تحویل تکه‌های متن با پارسر مربوطه."""
+    client_timeout = httpx.Timeout(connect=10.0, read=float(timeout), write=10.0, pool=10.0)
+    async with httpx.AsyncClient(timeout=client_timeout) as client:
+        async with client.stream("POST", url, json=payload, headers=headers) as res:
+            if res.status_code == 404 and missing_model:
+                await res.aread()
+                raise OllamaModelNotFoundError(missing_model)
+            if res.status_code != 200:
+                body = (await res.aread()).decode("utf-8", errors="replace")
+                raise LLMError(f"پاسخ ناموفق (کد {res.status_code}): {body}")
+            async for delta in parser(res.aiter_lines()):
+                yield delta
+
+
+async def _stream_api(
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, str]],
+    *,
+    temperature: float,
+    max_tokens: int,
+    timeout: int,
+) -> AsyncIterator[str]:
+    """جریان پاسخ از API ابری سازگار با OpenAI."""
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    async for delta in _stream_chat(
+        f"{base_url.rstrip('/')}/chat/completions",
+        payload,
+        iter_openai_sse_deltas,
+        timeout=timeout,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+    ):
+        yield delta
+
+
+async def _stream_ollama(
+    host: str,
+    model: str,
+    messages: list[dict[str, str]],
+    *,
+    temperature: float,
+    top_p: float,
+    max_tokens: int,
+    num_ctx: int,
+    timeout: int,
+    keep_alive: str,
+) -> AsyncIterator[str]:
+    """جریان پاسخ از سرویس محلی اولاما."""
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+        "keep_alive": keep_alive,
+        "options": {
+            "temperature": temperature,
+            "top_p": top_p,
+            "num_predict": max_tokens,
+            "num_ctx": num_ctx,
+            "repeat_penalty": 1.1,
+        },
+    }
+
+    try:
+        async for delta in _stream_chat(
+            f"{host}/api/chat",
+            payload,
+            iter_ollama_deltas,
+            timeout=timeout,
+            missing_model=(
+                f"مدل '{model}' در اولاما یافت نشد. لطفاً دستور `ollama pull {model}` را اجرا کنید."
+            ),
+        ):
+            yield delta
+
+    except httpx.ConnectError as exc:
+        log.error("اتصال به سرویس اولاما در %s برقرار نشد: %s", host, exc)
+        raise OllamaConnectionError(
+            f"عدم امکان اتصال به سرویس Ollama در آدرس {host}.\n"
+            "لطفاً مطمئن شوید دستور `ollama serve` اجرا شده است."
+        ) from exc
+
+    except httpx.TimeoutException as exc:
+        log.error("مهلت پاسخگویی جریانی مدل پس از %d ثانیه به پایان رسید.", timeout)
+        raise OllamaTimeoutError(
+            f"مدل پس از گذشت {timeout} ثانیه پاسخ نداد. ممکن است مدل برای منابع سخت‌افزاری سنگین باشد."
+        ) from exc
+
+    except LLMError:
+        raise
+
+    except Exception as exc:
+        log.exception("خطای ناشناخته در جریان پاسخ اولاما: %s", exc)
+        raise LLMError(f"خطا در پردازش مدل: {exc}") from exc
+
+
+async def stream_generate(
+    host: str,
+    model: str,
+    messages: list[dict[str, str]],
+    *,
+    temperature: float = 0.4,
+    top_p: float = 0.9,
+    max_tokens: int = 2048,
+    num_ctx: int = 8192,
+    timeout: int = 300,
+    keep_alive: str = "2h",
+    api_key: str = "",
+    api_base_url: str = "",
+    api_model: str = "",
+) -> AsyncIterator[str]:
+    """
+    پاسخ مدل را به صورت جریانی (تکه‌تکه) تولید می‌کند.
+
+    مانند chat_generate ابتدا API ابری امتحان می‌شود، اما بازگشت به اولاما فقط تا وقتی
+    مجاز است که هنوز هیچ تکه‌ای تحویل داده نشده باشد؛ وگرنه کاربر متن تکراری می‌دید.
+    """
+    if api_key:
+        target_api_model = api_model or "llama-3.3-70b-versatile"
+        target_base_url = api_base_url or "https://api.groq.com/openai/v1"
+        log.info("درخواست جریانی به API ابری پرسرعت (%s)...", target_api_model)
+        started = False
+        try:
+            async for delta in _stream_api(
+                base_url=target_base_url,
+                api_key=api_key,
+                model=target_api_model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=min(timeout, 60),
+            ):
+                started = True
+                yield delta
+            return
+        except Exception as exc:
+            if started:
+                raise
+            log.warning("فراخوانی جریانی API ابری ناموفق بود (%s)؛ انتقال به Ollama محلی...", exc)
+
+    async for delta in _stream_ollama(
+        host=host,
+        model=model,
+        messages=messages,
+        temperature=temperature,
+        top_p=top_p,
+        max_tokens=max_tokens,
+        num_ctx=num_ctx,
+        timeout=timeout,
+        keep_alive=keep_alive,
+    ):
+        yield delta
 
 
 async def check_ollama_health(host: str, timeout: float = 5.0) -> bool:

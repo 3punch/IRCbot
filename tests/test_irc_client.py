@@ -44,3 +44,47 @@ async def test_irc_privmsg_chat(sample_settings, memory_manager):
 
         mock_gen.assert_called_once()
         client.send_privmsg.assert_called_once_with("#ai-chat", "alice: درود بر شما!")
+
+
+def test_irc_chat_id_is_deterministic_and_case_insensitive(sample_settings, memory_manager):
+    # مقدار ثابت باید بین اجراهای مختلف فرآیند یکسان بماند (برخلاف هش داخلی پایتون)
+    assert IRCClient._chat_id_for("Alice") == IRCClient._chat_id_for("alice")
+    assert IRCClient._chat_id_for("alice") == 663665735
+
+
+@pytest.mark.asyncio
+async def test_irc_mention_is_case_insensitive(sample_settings, memory_manager):
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    client.send_privmsg = AsyncMock()
+
+    line = ":alice!user@host PRIVMSG #ai-chat :ircaibot سلام"
+
+    with patch("src.irc_client.chat_generate", new_callable=AsyncMock) as mock_gen:
+        mock_gen.return_value = ("درود!", None, {})
+        await client._handle_line(line)
+
+    mock_gen.assert_called_once()
+    client.send_privmsg.assert_called_once_with("#ai-chat", "alice: درود!")
+
+
+@pytest.mark.asyncio
+async def test_irc_mention_requires_exact_nick(sample_settings, memory_manager):
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    client.send_privmsg = AsyncMock()
+
+    # نام کاربری دیگری که فقط با نام ربات شروع می‌شود نباید منشن حساب شود
+    line = f":alice!user@host PRIVMSG #ai-chat :{sample_settings.irc_nickname}2 سلام"
+    await client._handle_line(line)
+
+    client.send_privmsg.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_irc_ignores_own_messages(sample_settings, memory_manager):
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    client.send_privmsg = AsyncMock()
+
+    nick = sample_settings.irc_nickname
+    await client._handle_line(f":{nick}!bot@host PRIVMSG #ai-chat :{nick}: سلام")
+
+    client.send_privmsg.assert_not_called()

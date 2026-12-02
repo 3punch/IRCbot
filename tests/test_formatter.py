@@ -13,9 +13,10 @@ def test_split_message_long_paragraphs():
     text = f"{p1}\n{p2}"
 
     chunks = split_message(text, max_size=80)
-    assert len(chunks) == 2
-    assert chunks[0] == p1
-    assert chunks[1] == p2
+    # هر پاراگراف از سقف مجاز بلندتر است، پس باید حتماً شکسته شود (نه یک پیام بزرگ‌تر از سقف)
+    assert len(chunks) == 4
+    assert all(len(chunk) <= 80 for chunk in chunks)
+    assert "".join(chunks).replace("\n", "") == p1 + p2
 
 
 def test_split_message_preserves_code_block():
@@ -46,3 +47,37 @@ def test_format_response_with_thinking():
     without_thinking = format_response_with_thinking(answer, thinking, show_thinking=False)
     assert without_thinking == answer
     assert "💭" not in without_thinking
+
+
+def test_split_message_hard_splits_overlong_line():
+    text = "x" * 500
+    chunks = split_message(text, max_size=100)
+    assert len(chunks) > 1
+    assert all(len(chunk) <= 100 for chunk in chunks)
+    assert "".join(chunks) == text
+
+
+def test_split_message_keeps_fences_balanced_in_every_chunk():
+    text = "```\n" + ("a" * 30) + "\n```\nپایان"
+    for max_size in range(20, 45):
+        chunks = split_message(text, max_size=max_size)
+        for chunk in chunks:
+            # هر بخش باید بلوک کد متوازن داشته باشد تا فرمت تلگرام خراب نشود
+            assert chunk.count("```") % 2 == 0, (max_size, chunk)
+
+
+def test_split_message_never_exceeds_limit():
+    parts = []
+    for i in range(40):
+        if i % 7 == 0:
+            parts.append("```python" if (i // 7) % 2 == 0 else "```")
+        elif i % 11 == 0:
+            parts.append("y" * 240)  # خط بسیار بلند بدون هیچ فاصله
+        else:
+            parts.append(f"خط شماره {i} " + ("متن نمونه " * 6))
+    text = "\n".join(parts)
+
+    for max_size in (40, 80, 160, 400):
+        chunks = split_message(text, max_size=max_size)
+        assert all(len(chunk) <= max_size for chunk in chunks), max_size
+        assert all(chunk.count("```") % 2 == 0 for chunk in chunks), max_size

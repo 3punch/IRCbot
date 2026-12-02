@@ -9,7 +9,7 @@ import json
 import logging
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from src.personas import get_persona
@@ -21,7 +21,7 @@ log = logging.getLogger("bot.memory")
 class ChatMessage:
     role: str  # "system", "user", "assistant"
     content: str
-    timestamp: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
 @dataclass
@@ -31,8 +31,8 @@ class ChatSession:
     custom_system_prompt: str | None = None
     model_override: str | None = None
     messages: list[ChatMessage] = field(default_factory=list)
-    created_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
-    updated_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
 class MemoryManager:
@@ -53,7 +53,18 @@ class MemoryManager:
         try:
             with open(self.file_path, encoding="utf-8") as f:
                 raw_data = json.load(f)
-            for chat_id_str, sess_data in raw_data.items():
+        except Exception as exc:
+            log.warning("بارگذاری حافظه گفتگوها با خطا مواجه شد: %s", exc)
+            return
+
+        if not isinstance(raw_data, dict):
+            log.warning("ساختار فایل حافظه نامعتبر است؛ از تاریخچه خالی استفاده می‌شود.")
+            return
+
+        restored = 0
+        for chat_id_str, sess_data in raw_data.items():
+            # یک جلسه خراب نباید کل تاریخچه را از بین ببرد
+            try:
                 chat_id = int(chat_id_str)
                 msgs = [
                     ChatMessage(
@@ -72,9 +83,11 @@ class MemoryManager:
                     created_at=sess_data.get("created_at", ""),
                     updated_at=sess_data.get("updated_at", ""),
                 )
-            log.info("تعداد %d جلسه چت از دیسک بازیابی شد.", len(self._sessions))
-        except Exception as exc:
-            log.warning("بارگذاری حافظه گفتگوها با خطا مواجه شد: %s", exc)
+                restored += 1
+            except Exception as exc:
+                log.warning("بازیابی جلسه «%s» ممکن نبود و نادیده گرفته شد: %s", chat_id_str, exc)
+
+        log.info("تعداد %d جلسه چت از دیسک بازیابی شد.", restored)
 
     def _save(self) -> None:
         """ذخیره‌سازی تاریخچه‌ها روی دیسک به صورت امن."""
@@ -111,7 +124,7 @@ class MemoryManager:
         with self._lock:
             session = self._sessions.setdefault(chat_id, ChatSession(chat_id=chat_id))
             session.messages.append(ChatMessage(role="user", content=content))
-            session.updated_at = datetime.utcnow().isoformat()
+            session.updated_at = datetime.now(timezone.utc).isoformat()
             self._prune(session)
             self._save()
 
@@ -119,7 +132,7 @@ class MemoryManager:
         with self._lock:
             session = self._sessions.setdefault(chat_id, ChatSession(chat_id=chat_id))
             session.messages.append(ChatMessage(role="assistant", content=content))
-            session.updated_at = datetime.utcnow().isoformat()
+            session.updated_at = datetime.now(timezone.utc).isoformat()
             self._prune(session)
             self._save()
 
@@ -134,7 +147,7 @@ class MemoryManager:
         with self._lock:
             if chat_id in self._sessions:
                 self._sessions[chat_id].messages.clear()
-                self._sessions[chat_id].updated_at = datetime.utcnow().isoformat()
+                self._sessions[chat_id].updated_at = datetime.now(timezone.utc).isoformat()
                 self._save()
 
     def set_persona(self, chat_id: int, persona_id: str) -> None:
@@ -142,21 +155,21 @@ class MemoryManager:
             session = self._sessions.setdefault(chat_id, ChatSession(chat_id=chat_id))
             session.persona_id = persona_id
             session.custom_system_prompt = None
-            session.updated_at = datetime.utcnow().isoformat()
+            session.updated_at = datetime.now(timezone.utc).isoformat()
             self._save()
 
     def set_custom_prompt(self, chat_id: int, prompt: str) -> None:
         with self._lock:
             session = self._sessions.setdefault(chat_id, ChatSession(chat_id=chat_id))
             session.custom_system_prompt = prompt
-            session.updated_at = datetime.utcnow().isoformat()
+            session.updated_at = datetime.now(timezone.utc).isoformat()
             self._save()
 
     def set_model(self, chat_id: int, model_name: str | None) -> None:
         with self._lock:
             session = self._sessions.setdefault(chat_id, ChatSession(chat_id=chat_id))
             session.model_override = model_name
-            session.updated_at = datetime.utcnow().isoformat()
+            session.updated_at = datetime.now(timezone.utc).isoformat()
             self._save()
 
     def get_model(self, chat_id: int, default_model: str) -> str:

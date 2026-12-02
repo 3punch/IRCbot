@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from typing import Any
 
 from telegram import (
     InlineKeyboardButton,
@@ -27,14 +28,16 @@ from telegram.ext import (
 )
 
 from src.config import Settings
-from src.formatter import format_response_with_thinking, split_message
+from src.formatter import MAX_CHUNK_SIZE, format_response_with_thinking, split_message
 from src.llm import (
     OllamaConnectionError,
     OllamaModelNotFoundError,
     OllamaTimeoutError,
-    chat_generate,
     check_ollama_health,
+    extract_thinking,
     get_available_models,
+    stream_generate,
+    strip_thinking_partial,
 )
 from src.memory import MemoryManager
 from src.personas import get_persona, list_personas
@@ -43,6 +46,10 @@ log = logging.getLogger("bot.telegram")
 
 
 class TelegramLLMBot:
+    # فاصله بین ویرایش‌های پیش‌نمایش استریم (تلگرام محدودیت نرخ ویرایش پیام دارد)
+    STREAM_EDIT_INTERVAL = 1.5
+    THINKING_PLACEHOLDER = "⏳ در حال فکر کردن…"
+
     def __init__(self, settings: Settings, memory: MemoryManager):
         self.settings = settings
         self.memory = memory
@@ -52,9 +59,9 @@ class TelegramLLMBot:
         """خاموش‌سازی تمیز ربات پس از مدت مشخص (برای چرخش بین Jobهای GitHub Actions)."""
         await asyncio.sleep(minutes * 60)
         log.info("زمان اجرای برنامه‌ریزی‌شده (%.0f دقیقه) به پایان رسید؛ خاموش‌سازی تمیز...", minutes)
-        if app.updater and app.updater.running:
-            await app.updater.stop()
-        await app.stop()
+        # stop_running تنها راه رسمی متوقف‌کردن run_polling از داخل یک Task است؛
+        # فراخوانی app.stop() اینجا باعث Deadlock می‌شد (stop منتظر خودِ همین Task می‌ماند).
+        app.stop_running()
 
     async def _post_init(self, app: Application) -> None:
         """تنظیم کارهای اولیه پس از ساخت اپلیکیشن و راه‌اندازی Event Loop."""
@@ -277,8 +284,8 @@ class TelegramLLMBot:
 
         if data == "btn_new_chat":
             self.memory.clear(chat_id)
-            await query.edit_message_text(
-                "🧹 **حافظه گفتگو پاک شد.** آماده شروع یک موضوع تازه هستیم!"
+            await self._edit_callback_safe(
+                query, "🧹 **حافظه گفتگو پاک شد.** آماده شروع یک موضوع تازه هستیم!"
             )
         elif data == "btn_personas":
             await self.cmd_persona(update, context)
@@ -292,19 +299,20 @@ class TelegramLLMBot:
             pid = data.split(":", 1)[1]
             self.memory.set_persona(chat_id, pid)
             p = get_persona(pid)
-            await query.edit_message_text(
-                f"✅ **شخصیت با موفقیت تغییر کرد:**\n\n{p.icon} **{p.name}**\n_{p.description}_"
+            await self._edit_callback_safe(
+                query,
+                f"✅ **شخصیت با موفقیت تغییر کرد:**\n\n{p.icon} **{p.name}**\n_{p.description}_",
             )
         elif data.startswith("set_model:"):
             target_model = data.split(":", 1)[1]
             self.memory.set_model(chat_id, target_model)
-            await query.edit_message_text(
-                f"✅ **مدل زبانی این گفتگو تغییر کرد به:**\n`{target_model}`"
+            await self._edit_callback_safe(
+                query, f"✅ **مدل زبانی این گفتگو تغییر کرد به:**\n`{target_model}`"
             )
         elif data == "reset_model_default":
             self.memory.set_model(chat_id, None)
-            await query.edit_message_text(
-                f"🔄 مدل به پیش‌فرض سیستم بازگردانده شد:\n`{self.settings.model_name}`"
+            await self._edit_callback_safe(
+                query, f"🔄 مدل به پیش‌فرض سیستم بازگردانده شد:\n`{self.settings.model_name}`"
             )
 
     # ---------------------------------------------------------------- دریافت پیام و ارسال به LLM
@@ -354,7 +362,7 @@ class TelegramLLMBot:
                 rf"@{re.escape(bot_username)}\b", "", raw_text, flags=re.IGNORECASE
             ).strip()
             if not user_text:
-                if is_reply_to_bot and update.message.reply_to_message.text:
+                if is_reply_to_bot:
                     user_text = "در مورد پیام بالا نظرت چیه؟"
                 else:
                     await self._send_safe_message(
@@ -373,27 +381,69 @@ class TelegramLLMBot:
         messages = self.memory.get_messages_for_llm(chat_id)
         active_model = self.memory.get_model(chat_id, self.settings.model_name)
 
-        # ارسال مداوم وضعیت "در حال تایپ" (typing action) تا زمان دریافت پاسخ
-        stop_typing = asyncio.Event()
+        # تولید پاسخ به صورت جریانی و نمایش تدریجی آن
+        await self._stream_reply(
+            update=update,
+            context=context,
+            chat_id=chat_id,
+            is_group=is_group,
+            messages=messages,
+            active_model=active_model,
+        )
 
-        async def send_typing_loop():
-            while not stop_typing.is_set():
-                try:
-                    await context.bot.send_chat_action(
-                        chat_id=chat_id,
-                        action=ChatAction.TYPING,
-                    )
-                except Exception:
-                    pass
-                try:
-                    await asyncio.wait_for(stop_typing.wait(), timeout=4.0)
-                except asyncio.TimeoutError:
-                    pass
+    # ---------------------------------------------------------------- پاسخ جریانی (Streaming)
 
-        typing_task = asyncio.create_task(send_typing_loop())
+    async def _typing_loop(
+        self, context: ContextTypes.DEFAULT_TYPE, chat_id: int, stop_event: asyncio.Event
+    ) -> None:
+        """ارسال مداوم وضعیت «در حال تایپ» تا پایان تولید پاسخ."""
+        while not stop_event.is_set():
+            try:
+                await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=4.0)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _stream_reply(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        is_group: bool,
+        messages: list[dict[str, str]],
+        active_model: str,
+    ) -> None:
+        """دریافت پاسخ مدل به صورت تکه‌تکه و ویرایش تدریجی یک پیام پیش‌نمایش."""
+        bot = update.get_bot()
+        received: list[str] = []
 
         try:
-            answer, thinking, stats = await chat_generate(
+            placeholder = await bot.send_message(
+                chat_id=chat_id,
+                text=self.THINKING_PLACEHOLDER,
+                reply_to_message_id=(update.message.message_id if is_group else None),
+            )
+        except Exception as exc:
+            log.warning("ارسال پیام پیش‌نمایش استریم ناموفق بود: %s", exc)
+            placeholder = None
+
+        async def fail(err_msg: str) -> None:
+            await self._handle_stream_error(
+                update, bot, chat_id, placeholder, is_group, received, err_msg
+            )
+
+        stop_typing = asyncio.Event()
+        typing_task = asyncio.create_task(self._typing_loop(context, chat_id, stop_typing))
+
+        try:
+            loop = asyncio.get_running_loop()
+            last_edit_at = 0.0
+            last_preview = ""
+
+            async for delta in stream_generate(
                 host=self.settings.ollama_host,
                 model=active_model,
                 messages=messages,
@@ -406,7 +456,23 @@ class TelegramLLMBot:
                 api_key=self.settings.api_key,
                 api_base_url=self.settings.api_base_url,
                 api_model=self.settings.api_model,
-            )
+            ):
+                received.append(delta)
+                if placeholder is None:
+                    continue
+                now = loop.time()
+                if now - last_edit_at < self.STREAM_EDIT_INTERVAL:
+                    continue
+                preview = strip_thinking_partial("".join(received))
+                # پیش‌نمایش نباید از سقف یک پیام عبور کند تا در پایان، متن نهایی
+                # دقیقاً جای همین پیام بنشیند و پیام اضافه‌ای برای کاربر ساخته نشود
+                if not preview or preview == last_preview or len(preview) > MAX_CHUNK_SIZE:
+                    continue
+                last_edit_at = now
+                last_preview = preview
+                await self._edit_message_safe(bot, chat_id, placeholder.message_id, preview)
+
+            thinking, answer = extract_thinking("".join(received))
 
             # ثبت پاسخ دستیار در حافظه
             self.memory.add_assistant_message(chat_id, answer)
@@ -418,15 +484,11 @@ class TelegramLLMBot:
                 show_thinking=self.settings.show_thinking,
             )
 
-            # ارسال پیام به کاربر (در گروه‌ها با ریپلای روی پیام کاربر)
-            chunks = split_message(full_reply)
-            reply_to_id = update.message.message_id if is_group else None
-            for idx, chunk in enumerate(chunks):
-                await self._send_safe_message(
-                    update,
-                    chunk,
-                    reply_to_message_id=(reply_to_id if idx == 0 else None),
-                )
+            # تلگرام اجازه ارسال پیام خالی را نمی‌دهد
+            if not full_reply.strip():
+                full_reply = "پاسخی از مدل دریافت نشد. لطفاً دوباره تلاش کنید."
+
+            await self._finalize_reply(update, bot, chat_id, placeholder, is_group, full_reply)
 
         except OllamaConnectionError as exc:
             err_msg = (
@@ -434,15 +496,15 @@ class TelegramLLMBot:
                 f"{exc}\n\n"
                 "💡 **راهکار:** لطفاً بررسی کنید سرویس اولاما روشن باشد (`ollama serve`)."
             )
-            await self._send_safe_message(update, err_msg)
+            await fail(err_msg)
 
         except OllamaModelNotFoundError as exc:
             err_msg = (
                 "⚠️ **مدل انتخاب‌شده یافت نشد**\n\n"
                 f"{exc}\n\n"
-                f"💡 با دستور `/model` می‌توانید از میان مدل‌های نصب‌شده یکی را انتخاب کنید."
+                "💡 با دستور `/model` می‌توانید از میان مدل‌های نصب‌شده یکی را انتخاب کنید."
             )
-            await self._send_safe_message(update, err_msg)
+            await fail(err_msg)
 
         except OllamaTimeoutError as exc:
             err_msg = (
@@ -450,7 +512,7 @@ class TelegramLLMBot:
                 f"{exc}\n\n"
                 "💡 پیشنهاد می‌شود از مدل‌های سبک‌تر مثل `qwen2.5:7b` استفاده کنید یا مهلت را در تنظیمات افزایش دهید."
             )
-            await self._send_safe_message(update, err_msg)
+            await fail(err_msg)
 
         except Exception as exc:
             log.exception("خطای پیش‌بینی‌نشده در پردازش پیام: %s", exc)
@@ -459,13 +521,112 @@ class TelegramLLMBot:
                 f"جزئیات: `{str(exc)}`\n"
                 "لطفاً مجدداً تلاش کنید یا با دستور `/new` یک گفتگوی تازه آغاز نمایید."
             )
-            await self._send_safe_message(update, err_msg)
+            await fail(err_msg)
 
         finally:
             stop_typing.set()
             await typing_task
 
+    async def _finalize_reply(
+        self,
+        update: Update,
+        bot: Any,
+        chat_id: int,
+        placeholder: Any | None,
+        is_group: bool,
+        text: str,
+    ) -> None:
+        """نشاندن متن نهایی روی پیام پیش‌نمایش و ارسال بخش‌های باقی‌مانده."""
+        chunks = split_message(text)
+
+        if placeholder is None:
+            reply_to_id = update.message.message_id if is_group else None
+            for idx, chunk in enumerate(chunks):
+                await self._send_safe_message(
+                    update,
+                    chunk,
+                    reply_to_message_id=(reply_to_id if idx == 0 else None),
+                )
+            return
+
+        await self._edit_message_safe(
+            bot, chat_id, placeholder.message_id, chunks[0], ParseMode.MARKDOWN
+        )
+        for chunk in chunks[1:]:
+            await self._send_safe_message(update, chunk)
+
+    async def _handle_stream_error(
+        self,
+        update: Update,
+        bot: Any,
+        chat_id: int,
+        placeholder: Any | None,
+        is_group: bool,
+        received: list[str],
+        err_msg: str,
+    ) -> None:
+        """نمایش خطا؛ اگر بخشی از پاسخ تولید شده باشد، همان متن ناقص حفظ می‌شود."""
+        err_msg = err_msg[:MAX_CHUNK_SIZE]  # پیام خطای بسیار طولانی نباید ویرایش را بشکند
+        partial = strip_thinking_partial("".join(received))
+        if partial:
+            await self._finalize_reply(
+                update,
+                bot,
+                chat_id,
+                placeholder,
+                is_group,
+                f"{partial}\n\n⚠️ **پاسخ ناقص ماند:** {err_msg}",
+            )
+            return
+
+        if placeholder is not None:
+            await self._edit_message_safe(
+                bot, chat_id, placeholder.message_id, err_msg, ParseMode.MARKDOWN
+            )
+        else:
+            await self._send_safe_message(update, err_msg)
+
     # ---------------------------------------------------------------- ابزارهای کمکی ارسال پیام
+
+    async def _edit_callback_safe(self, query: Any, text: str) -> None:
+        """ویرایش امن پیام دکمه شیشه‌ای (با Markdown و بازگشت خودکار به متن ساده)."""
+        if query.message is None:
+            return
+        await self._edit_message_safe(
+            query.get_bot(),
+            query.message.chat_id,
+            query.message.message_id,
+            text,
+            ParseMode.MARKDOWN,
+        )
+
+    async def _edit_message_safe(
+        self,
+        bot: Any,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        parse_mode: str | None = None,
+    ) -> None:
+        """ویرایش پیام با شناسه آن؛ اگر Markdown نامعتبر باشد به متن ساده برمی‌گردد."""
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                parse_mode=parse_mode,
+                disable_web_page_preview=True,
+            )
+        except BadRequest as exc:
+            if "not modified" in str(exc).lower():
+                return
+            if parse_mode is not None:
+                log.warning("ویرایش پیام با Markdown ناموفق بود (%s)، تلاش با متن ساده...", exc)
+                await self._edit_message_safe(bot, chat_id, message_id, text, None)
+            else:
+                log.error("ویرایش پیام %s ناموفق بود: %s", message_id, exc)
+        except Exception as exc:
+            log.error("خطا در ویرایش پیام: %s", exc)
 
     async def _send_safe_message(
         self,

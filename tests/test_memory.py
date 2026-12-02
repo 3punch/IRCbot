@@ -92,3 +92,24 @@ def test_memory_stats(memory_manager):
     stats = memory_manager.get_stats(chat_id)
     assert stats["turns"] == 2
     assert stats["messages_count"] == 3
+
+
+def test_memory_load_survives_corrupt_entry(temp_state_dir):
+    import json
+    import os
+
+    os.makedirs(temp_state_dir, exist_ok=True)
+    file_path = os.path.join(temp_state_dir, "chat_memory.json")
+    with open(file_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "not-a-number": {"messages": []},
+                "1234": {"persona_id": "coder", "messages": [{"role": "user", "content": "hi"}]},
+            },
+            f,
+        )
+
+    manager = MemoryManager(state_dir=temp_state_dir, max_turns=5)
+    # جلسه سالم باید بازیابی شود و جلسه خراب نباید کل فایل را از بین ببرد
+    assert manager.get_or_create_session(1234).persona_id == "coder"
+    assert len(manager.get_or_create_session(1234).messages) == 1

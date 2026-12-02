@@ -3,14 +3,21 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
+from src import llm as llm_module
 from src.llm import (
+    LLMError,
     OllamaConnectionError,
     OllamaModelNotFoundError,
     OllamaTimeoutError,
+    _stream_ollama,
     chat_generate,
     check_ollama_health,
     extract_thinking,
     get_available_models,
+    iter_ollama_deltas,
+    iter_openai_sse_deltas,
+    stream_generate,
+    strip_thinking_partial,
 )
 
 
@@ -148,3 +155,154 @@ async def test_chat_generate_api_success():
         )
         assert answer == "پاسخ سریع با هوش ابری!"
         assert stats["source"] == "api"
+
+
+# ---------------------------------------------------------------- استریم
+
+
+async def _as_lines(items: list[str]):
+    for item in items:
+        yield item
+
+
+OPEN_THINK = chr(60) + "think" + chr(62)
+CLOSE_THINK = chr(60) + "/think" + chr(62)
+
+
+def test_strip_thinking_partial_removes_closed_blocks():
+    raw = f"متن اول{OPEN_THINK}استدلال{CLOSE_THINK}متن دوم"
+    assert strip_thinking_partial(raw) == "متن اولمتن دوم"
+
+
+def test_strip_thinking_partial_hides_unfinished_block():
+    # مدل هنوز داخل بلوک تفکر است؛ نباید تگ خام به کاربر برسد
+    raw = f"مقدمه{OPEN_THINK}در حال استدلال"
+    assert strip_thinking_partial(raw) == "مقدمه"
+    assert strip_thinking_partial("") == ""
+    assert strip_thinking_partial("بدون تفکر") == "بدون تفکر"
+
+
+@pytest.mark.asyncio
+async def test_iter_ollama_deltas_parses_ndjson():
+    lines = [
+        '{"message": {"content": "سلام"}}',
+        "",
+        '{"message": {"content": " دنیا"}, "done": false}',
+        '{"done": true}',
+        "خط نامعتبر",
+    ]
+    deltas = [delta async for delta in iter_ollama_deltas(_as_lines(lines))]
+    assert deltas == ["سلام", " دنیا"]
+
+
+@pytest.mark.asyncio
+async def test_iter_openai_sse_deltas_stops_at_done():
+    lines = [
+        'data: {"choices": [{"delta": {"content": "سلام"}}]}',
+        "data: [DONE]",
+        'data: {"choices": [{"delta": {"content": " دنیا"}}]}',
+    ]
+    deltas = [delta async for delta in iter_openai_sse_deltas(_as_lines(lines))]
+    assert deltas == ["سلام"]
+
+
+@pytest.mark.asyncio
+async def test_stream_generate_falls_back_to_ollama(monkeypatch):
+    async def failing_api(*args, **kwargs):
+        raise LLMError("api down")
+        yield ""  # pragma: no cover
+
+    async def fake_ollama(*args, **kwargs):
+        yield "از اولاما"
+
+    monkeypatch.setattr(llm_module, "_stream_api", failing_api)
+    monkeypatch.setattr(llm_module, "_stream_ollama", fake_ollama)
+
+    deltas = [
+        delta
+        async for delta in stream_generate(
+            host="http://localhost:11434",
+            model="qwen2.5:14b",
+            messages=[{"role": "user", "content": "سلام"}],
+            api_key="gsk_test123",
+        )
+    ]
+    assert deltas == ["از اولاما"]
+
+
+@pytest.mark.asyncio
+async def test_stream_generate_does_not_restart_after_partial_output(monkeypatch):
+    async def broken_api(*args, **kwargs):
+        yield "نیمه"
+        raise LLMError("قطع شد")
+
+    async def fake_ollama(*args, **kwargs):
+        yield "نباید اجرا شود"
+
+    monkeypatch.setattr(llm_module, "_stream_api", broken_api)
+    monkeypatch.setattr(llm_module, "_stream_ollama", fake_ollama)
+
+    with pytest.raises(LLMError):
+        [
+            delta
+            async for delta in stream_generate(
+                host="http://localhost:11434",
+                model="qwen2.5:14b",
+                messages=[{"role": "user", "content": "سلام"}],
+                api_key="gsk_test123",
+            )
+        ]
+
+
+def _patch_streaming_client(monkeypatch, handler) -> None:
+    """جایگزینی AsyncClient با یک MockTransport تا جریان NDJSON قابل تست باشد."""
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "src.llm.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_ollama_reads_ndjson(monkeypatch):
+    body = '{"message": {"content": "سلام"}}\n{"done": true}\n'.encode()
+    _patch_streaming_client(monkeypatch, lambda request: httpx.Response(200, content=body))
+
+    deltas = [
+        delta
+        async for delta in _stream_ollama(
+            host="http://localhost:11434",
+            model="qwen2.5:14b",
+            messages=[{"role": "user", "content": "سلام"}],
+            temperature=0.4,
+            top_p=0.9,
+            max_tokens=64,
+            num_ctx=512,
+            timeout=5,
+            keep_alive="2h",
+        )
+    ]
+    assert deltas == ["سلام"]
+
+
+@pytest.mark.asyncio
+async def test_stream_ollama_model_not_found(monkeypatch):
+    _patch_streaming_client(
+        monkeypatch, lambda request: httpx.Response(404, text="model not found")
+    )
+
+    with pytest.raises(OllamaModelNotFoundError):
+        [
+            delta
+            async for delta in _stream_ollama(
+                host="http://localhost:11434",
+                model="nonexistent-model",
+                messages=[{"role": "user", "content": "سلام"}],
+                temperature=0.4,
+                top_p=0.9,
+                max_tokens=64,
+                num_ctx=512,
+                timeout=5,
+                keep_alive="2h",
+            )
+        ]

@@ -523,3 +523,29 @@ async def test_privmsg_preserves_code_indentation(sample_settings, memory_manage
 
     payloads = [_payload(c.args[0]) for c in client._send.call_args_list]
     assert payloads == ["کد:", "    def f():", "        return 1"]
+
+
+@pytest.mark.asyncio
+async def test_irc_joke_command_is_instant_and_free(sample_settings, memory_manager):
+    from src.jokes import JOKES
+
+    client = IRCClient(
+        settings=sample_settings.model_copy(update={"daily_message_limit": 1}),
+        memory=memory_manager,
+    )
+    client.send_privmsg = AsyncMock()
+    nick = sample_settings.irc_nickname
+
+    # !joke نباید مدل را صدا بزند و نباید سهمیه مصرف کند
+    with patch("src.irc_client.chat_generate", new_callable=AsyncMock) as mock_gen:
+        await client._handle_line(f":alice!user@host PRIVMSG #ai-chat :{nick} !joke")
+        await client._handle_line(f":alice!user@host PRIVMSG #ai-chat :{nick} !joke")
+
+    mock_gen.assert_not_called()
+    replies = [c.args[1] for c in client.send_privmsg.call_args_list]
+    assert len(replies) == 2
+    assert all(any(j in r for j in JOKES) for r in replies)
+    # دو جوک پیاپی نباید تکراری باشند
+    assert replies[0] != replies[1]
+    # هنوز سهمیهٔ کامل دارد (جوک‌ها رایگان‌اند)
+    assert client.quota.remaining(IRCClient._chat_id_for("alice")) == 1

@@ -13,6 +13,18 @@ def test_personas_exist():
     assert "concise" in ids
 
 
+def test_funny_personas_exist():
+    ids = [p.id for p in list_personas()]
+    for fun_id in ("pirate", "gamer", "hype"):
+        assert fun_id in ids
+    # ids must stay unique and all fields non-empty
+    personas = list_personas()
+    assert len({p.id for p in personas}) == len(personas)
+    for p in personas:
+        assert p.name.strip() and p.icon and p.description.strip()
+        assert len(p.system_prompt) > 50
+
+
 def test_get_persona_valid():
     coder = get_persona("coder")
     assert coder.id == "coder"

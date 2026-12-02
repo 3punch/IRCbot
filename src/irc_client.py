@@ -13,6 +13,7 @@ import zlib
 
 from src.access import DailyQuota, parse_nicks
 from src.config import Settings
+from src.jokes import pick_joke
 from src.llm import chat_generate
 from src.memory import MemoryManager
 
@@ -60,6 +61,8 @@ class IRCClient:
         # با close() فعال می‌شود تا انتظار backoff فوراً قطع شود
         self._stop_event = asyncio.Event()
         self._nick_attempts = 0
+        # آخرین جوک گفته‌شده تا !joke پشت‌سرهم تکراری نباشد
+        self._last_joke: str | None = None
 
     @staticmethod
     def _chat_id_for(nick: str) -> int:
@@ -327,6 +330,12 @@ class IRCClient:
         if clean_query.lower() in ("!new", "!reset", "!clear"):
             self.memory.clear(chat_id)
             await self.send_privmsg(reply_target, f"{sender}: حافظه مکالمه پاک شد.")
+            return
+
+        # دستور جوک: آنی و بدون فراخوانی مدل یا سهمیه
+        if clean_query.lower() == "!joke":
+            self._last_joke = pick_joke(self._last_joke)
+            await self.send_privmsg(reply_target, f"{sender}: {self._last_joke}")
             return
 
         # ذکر بدون متن (مثلاً فقط «IRCAIBot:») نباید به مدل فرستاده شود

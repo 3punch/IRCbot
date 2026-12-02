@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
 from datetime import timedelta
 from pathlib import Path
@@ -34,6 +35,7 @@ from telegram.ext import (
 from src.access import AccessPolicy, DailyQuota
 from src.config import Settings
 from src.formatter import MAX_CHUNK_SIZE, format_response_with_thinking, split_message
+from src.jokes import pick_joke
 from src.llm import (
     OllamaConnectionError,
     OllamaModelNotFoundError,
@@ -55,6 +57,50 @@ RETRY_AFTER_MARGIN = 0.5
 # پیام‌های کنترل دسترسی
 ACCESS_DENIED_MESSAGE = "⛔ دسترسی شما به این ربات مجاز نیست."
 OWNER_ONLY_MESSAGE = "⛔ این بخش فقط برای مالک ربات در دسترس است."
+
+# ─────────────────────────────── پاسخ‌های بامزهٔ تصادفی ───────────────────────────────
+# برای اینکه ربات هر بار یک‌جور و رباتی جواب ندهد، چند لحن شاد داریم و
+# یکی از آن‌ها به‌صورت تصادفی انتخاب می‌شود.
+
+# وقتی در گروه فقط ربات را تگ می‌کنند بدون اینکه چیزی بگویند
+EMPTY_ADDRESS_REPLIES = (
+    "جونم؟ صدام زدی؟ 🤡 بگو در خدمتم!",
+    "من اینجام! 📡 صدا ضعیف بود یا داری فکر می‌کنی چی بپرسی؟ 😄",
+    "هی! 👋 تگم کردی ولی پیامت رو فراموش کردی؛ بگو ببینم چی لازم داری؟",
+    "صدام اومد؟ 🎤 اگه آره بگو، اگه نه یه بار دیگه تگم کن 😂",
+    "بله بله، هستم! 🙋‍♂️ سوالت رو بفرست تا بترکونیم!",
+)
+
+# پیام‌های موفقیت /new و /clear
+RESET_REPLIES = (
+    "🧹 **حافظه گفتگو با موفقیت پاک شد.**\nآماده‌ام برای گفتگوی جدید در هر موضوعی که بخواهید!",
+    "🧹 **فرمت شد!** حافظه مثل روز اولشه؛ حتی خاطرات بدِ قبلی هم پاک شد 😄 موضوع جدید چیه؟",
+    "♻️ **حافظه صفر شد!** مثل RAM بعد از ری‌استارت؛ بزن بریم برای گفتگوی تازه!",
+    "✨ **صفحه سفید شد!** من آماده‌ام؛ تو بگو از کجا شروع کنیم 🚀",
+)
+
+# پیام‌های موفقیت /undo
+UNDO_REPLIES = (
+    "↩️ آخرین نوبت گفتگو حذف شد ({removed} پیام). حالا می‌توانید پرسش را اصلاح کنید.",
+    "🗑️ **اوپس!** پرسش و پاسخ آخر رفت سطل زباله ({removed} پیام)؛ دوباره بپرس تا بهترش کنم 😄",
+    "↩️ **برگشت به عقب!** {removed} پیام آخر حذف شد؛ این بار درستش می‌کنیم 💪",
+)
+
+# خط پایانی خوش‌آمد /start (گزینه‌های بامزه به‌صورت تصادفی)
+START_FOOTERS = (
+    "💬 برای شروع، کافی است پرسش یا درخواست خود را در قالب یک پیام ارسال کنید.",
+    "💬 همین که بود؟ یه پیام بنویس تا جادو شروع بشه 🪄",
+    "💬 منتظر پیام بعدیتم! بپرس، بگو، یا فقط اومدی اوقاتت خوش بشه 😄",
+    "💬 قانون ما ساده‌ست: تو بپرس، من پاسخ بدم، تو بخندی 🤝",
+)
+
+# پیام «در حال فکر کردن» حین استریم (هر بار یکی از این‌ها)
+THINKING_PLACEHOLDERS = (
+    "⏳ در حال فکر کردن…",
+    "🧠 دارم به عمیق‌ترین لایه‌های ذهنم نگاه می‌کنم…",
+    "🔮 کرهٔ بلورین در حال چرخش…",
+    "☕ یه قهوه الکی می‌خورم و فکر می‌کنم…",
+)
 
 # پسوندهای متنی قابل ارسال به مدل و سقف حجم فایل
 SUPPORTED_DOCUMENT_SUFFIXES = frozenset(
@@ -113,7 +159,6 @@ def _retry_after_seconds(exc: RetryAfter) -> float:
 class TelegramLLMBot:
     # فاصله بین ویرایش‌های پیش‌نمایش استریم (تلگرام محدودیت نرخ ویرایش پیام دارد)
     STREAM_EDIT_INTERVAL = 1.5
-    THINKING_PLACEHOLDER = "⏳ در حال فکر کردن…"
     # حداکثر تلاش برای ارسال/ویرایش پیام وقتی تلگرام محدودیت نرخ اعمال می‌کند
     MAX_SEND_ATTEMPTS = 3
 
@@ -125,6 +170,8 @@ class TelegramLLMBot:
         self._chat_locks: dict[int, asyncio.Lock] = {}
         # گزینه‌های فعلی /model برای هر چت؛ callback_data تلگرام محدود به ۶۴ بایت است
         self._model_choices: dict[int, list[str]] = {}
+        # آخرین جوک گفته‌شده تا /joke پشت‌سرهم یک جوک را تکرار نکند
+        self._last_joke: str | None = None
         # allowlist کاربران/چت‌ها، مالک ربات و سهمیهٔ روزانهٔ هر کاربر
         self.access = AccessPolicy.from_settings(settings)
         self.quota = DailyQuota(limit=settings.daily_message_limit)
@@ -236,6 +283,7 @@ class TelegramLLMBot:
         app.add_handler(CommandHandler("export", self.cmd_export))
         app.add_handler(CommandHandler("undo", self.cmd_undo))
         app.add_handler(CommandHandler("id", self.cmd_id))
+        app.add_handler(CommandHandler("joke", self.cmd_joke))
 
         # ثبت رویداد دکمه‌های شیشه‌ای
         app.add_handler(CallbackQueryHandler(self.handle_callback))
@@ -306,8 +354,9 @@ class TelegramLLMBot:
             "• حافظه مکالمه و پاسخ‌دهی پیوسته به گفتگوها\n"
             "• پاسخ به سوالات علمی، برنامه‌نویسی، نگارش، تحلیل و ترجمه\n"
             "• پشتیبانی از مدل‌های استدلالی (مانند DeepSeek-R1 و Qwen 2.5)\n"
-            "• تغییر سریع شخصیت یا مدل با دکمه‌های شیشه‌ای\n\n"
-            "💬 برای شروع، کافی است پرسش یا درخواست خود را در قالب یک پیام ارسال کنید."
+            "• تغییر سریع شخصیت یا مدل با دکمه‌های شیشه‌ای\n"
+            "• `/joke` هم داریم برای وقتی که جدی گرفتنش سخت می‌شه 😂\n\n"
+            f"{random.choice(START_FOOTERS)}"
         )
 
         await self._send_safe_message(update, text, reply_markup=reply_markup)
@@ -324,6 +373,7 @@ class TelegramLLMBot:
             "• `/export` : دریافت تاریخچه گفتگو به صورت فایل Markdown\n"
             "• `/undo` : حذف آخرین نوبت گفتگو (پرسش و پاسخ اخیر)\n"
             "• `/id` : نمایش شناسهٔ عددی چت و کاربر (برای تنظیم فهرست دسترسی)\n"
+            "• `/joke` : یک جوک تازه و بی‌استرس! 😂\n"
             "• `/help` : نمایش همین راهنما\n\n"
             "📎 یک فایل متنی (txt، md، py، json، csv و…) هم می‌توانید بفرستید تا \n"
             "دربارهٔ محتوایش پاسخ بدهم.\n\n"
@@ -338,8 +388,7 @@ class TelegramLLMBot:
         """پاک کردن حافظه گفتگو."""
         chat_id = update.effective_chat.id
         self.memory.clear(chat_id)
-        text = "🧹 **حافظه گفتگو با موفقیت پاک شد.**\nآماده‌ام برای گفتگوی جدید در هر موضوعی که بخواهید!"
-        await self._send_safe_message(update, text)
+        await self._send_safe_message(update, random.choice(RESET_REPLIES))
 
     async def cmd_model(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """نمایش و تغییر مدل فعال (فقط مالک)."""
@@ -488,9 +537,7 @@ class TelegramLLMBot:
         if not removed:
             await self._send_safe_message(update, "🤷 چیزی برای حذف کردن وجود ندارد.")
             return
-        await self._send_safe_message(
-            update, f"↩️ آخرین نوبت گفتگو حذف شد ({removed} پیام). حالا می‌توانید پرسش را اصلاح کنید."
-        )
+        await self._send_safe_message(update, random.choice(UNDO_REPLIES).format(removed=removed))
 
     async def cmd_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """نمایش شناسه‌های عددی چت و کاربر برای پیکربندی allowlist."""
@@ -517,6 +564,14 @@ class TelegramLLMBot:
             lines.append(f"• وضعیت دسترسی شما: {status}")
 
         await self._send_safe_message(update, "\n".join(lines))
+
+    async def cmd_joke(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """جوک تصادفی از بانک جوک‌ها؛ آنی و بدون فراخوانی مدل."""
+        self._last_joke = pick_joke(self._last_joke)
+        await self._send_safe_message(
+            update,
+            f"😂 {self._last_joke}\n\n_بیشتر می‌خوای؟ مستقیم ازم بپرس یا یه `/joke` دیگه بزن!_",
+        )
 
     # ---------------------------------------------------------------- دکمه‌های شیشه‌ای
 
@@ -626,7 +681,7 @@ class TelegramLLMBot:
                 else:
                     await self._send_safe_message(
                         update,
-                        "جونم؟ صدام زدی؟ 🤡 بگو در خدمتم!",
+                        random.choice(EMPTY_ADDRESS_REPLIES),
                         reply_to_message_id=update.message.message_id,
                     )
                     return
@@ -795,7 +850,7 @@ class TelegramLLMBot:
             placeholder = await self._call_with_retry(
                 bot.send_message,
                 chat_id=chat_id,
-                text=self.THINKING_PLACEHOLDER,
+                text=random.choice(THINKING_PLACEHOLDERS),
                 reply_to_message_id=(update.message.message_id if is_group else None),
             )
         except Exception as exc:

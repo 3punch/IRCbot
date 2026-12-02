@@ -113,3 +113,22 @@ def test_memory_load_survives_corrupt_entry(temp_state_dir):
     # جلسه سالم باید بازیابی شود و جلسه خراب نباید کل فایل را از بین ببرد
     assert manager.get_or_create_session(1234).persona_id == "coder"
     assert len(manager.get_or_create_session(1234).messages) == 1
+
+
+def test_get_history_returns_copy(memory_manager):
+    memory_manager.add_user_message(1, "سلام")
+    history = memory_manager.get_history(1)
+    assert [m.content for m in history] == ["سلام"]
+    # دست‌کاری خروجی نباید حافظه اصلی را تغییر دهد
+    history.clear()
+    assert len(memory_manager.get_history(1)) == 1
+
+
+def test_remove_last_turn_drops_user_and_assistant(memory_manager):
+    memory_manager.add_user_message(1, "پرسش")
+    memory_manager.add_assistant_message(1, "پاسخ")
+
+    assert memory_manager.remove_last_turn(1) == 2
+    assert memory_manager.get_stats(1)["messages_count"] == 0
+    # روی حافظه خالی نباید خطا بدهد
+    assert memory_manager.remove_last_turn(1) == 0

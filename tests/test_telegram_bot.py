@@ -460,3 +460,82 @@ async def test_daily_quota_blocks_extra_messages(sample_settings, memory_manager
     assert memory_manager.get_stats(909)["messages_count"] == 2
     second_bot.edit_message_text.assert_not_called()
     assert "سهمیهٔ روزانه" in second_bot.send_message.call_args[1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_handle_document_feeds_file_to_model(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=321, user_id=654, message_id=5, text="")
+    update.message.document.file_name = "notes.md"
+    update.message.document.file_size = 12
+    update.message.document.file_id = "file-1"
+    update.message.caption = "این فایل را خلاصه کن"
+    update.message.entities = []
+    update.message.caption_entities = []
+
+    telegram_file = MagicMock()
+    telegram_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"# hello\nworld"))
+    mock_bot.get_file = AsyncMock(return_value=telegram_file)
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def fake_stream(**kwargs):
+        yield "خلاصه: سلام دنیا"
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream()):
+        await bot.handle_document(update, context)
+
+    history = memory_manager.get_history(321)
+    assert history[0].role == "user"
+    assert "hello" in history[0].content
+    assert "این فایل را خلاصه کن" in history[0].content
+    assert history[1].content == "خلاصه: سلام دنیا"
+
+
+@pytest.mark.asyncio
+async def test_handle_document_rejects_binary_files(sample_settings, memory_manager):
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=322, user_id=654, message_id=6, text="")
+    update.message.document.file_name = "scan.pdf"
+    update.message.document.file_size = 100
+    update.message.document.file_id = "file-2"
+    update.message.entities = []
+    update.message.caption_entities = []
+    context = MagicMock()
+    context.bot = mock_bot
+
+    await bot.handle_document(update, context)
+
+    mock_bot.get_file.assert_not_called()
+    assert "فقط فایل‌های متنی" in mock_bot.send_message.call_args[1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_cmd_export_sends_markdown_file(sample_settings, memory_manager):
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    memory_manager.add_user_message(77, "سلام")
+    memory_manager.add_assistant_message(77, "درود")
+    update, mock_bot = _private_update(chat_id=77, user_id=1, message_id=1, text="/export")
+
+    await bot.cmd_export(update, MagicMock())
+
+    kwargs = mock_bot.send_document.call_args[1]
+    assert kwargs["filename"] == "chat-77.md"
+    payload = kwargs["document"].getvalue().decode("utf-8")
+    assert "سلام" in payload
+    assert "درود" in payload
+
+
+@pytest.mark.asyncio
+async def test_cmd_undo_removes_last_turn(sample_settings, memory_manager):
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    memory_manager.add_user_message(88, "پرسش")
+    memory_manager.add_assistant_message(88, "پاسخ")
+    update, mock_bot = _private_update(chat_id=88, user_id=1, message_id=1, text="/undo")
+
+    await bot.cmd_undo(update, MagicMock())
+
+    assert memory_manager.get_stats(88)["messages_count"] == 0
+    assert "حذف شد" in mock_bot.send_message.call_args[1]["text"]

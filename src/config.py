@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     # حافظه گفتگو
     max_history_turns: int = Field(default=15, ge=1, le=100, alias="MAX_HISTORY_TURNS")
 
+    # حداکثر کاراکتر استخراج‌شده از فایل متنی که به مدل فرستاده می‌شود
+    max_file_chars: int = Field(default=6000, ge=500, le=40000, alias="MAX_FILE_CHARS")
+
     # شخصیت و رفتار
     default_persona: str = Field(default="general", alias="DEFAULT_PERSONA")
     show_thinking: bool = Field(default=True, alias="SHOW_THINKING")

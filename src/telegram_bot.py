@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 from telegram import (
@@ -54,6 +56,47 @@ RETRY_AFTER_MARGIN = 0.5
 # پیام‌های کنترل دسترسی
 ACCESS_DENIED_MESSAGE = "⛔ دسترسی شما به این ربات مجاز نیست."
 OWNER_ONLY_MESSAGE = "⛔ این بخش فقط برای مالک ربات در دسترس است."
+
+# پسوندهای متنی قابل ارسال به مدل و سقف حجم فایل
+SUPPORTED_DOCUMENT_SUFFIXES = frozenset(
+    {
+        ".c",
+        ".cpp",
+        ".csv",
+        ".go",
+        ".h",
+        ".html",
+        ".ini",
+        ".java",
+        ".js",
+        ".json",
+        ".jsx",
+        ".log",
+        ".md",
+        ".markdown",
+        ".py",
+        ".rs",
+        ".rst",
+        ".sh",
+        ".sql",
+        ".toml",
+        ".ts",
+        ".tsx",
+        ".txt",
+        ".xml",
+        ".yaml",
+        ".yml",
+    }
+)
+MAX_DOCUMENT_BYTES = 5 * 1024 * 1024
+
+
+def _decode_document(raw: bytes) -> str:
+    """رمزگشایی فایل متنی؛ UTF-8 و در صورت خطا نسخهٔ جایگزینی‌شده."""
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
 
 
 def _retry_after_seconds(exc: RetryAfter) -> float:
@@ -173,12 +216,15 @@ class TelegramLLMBot:
         app.add_handler(CommandHandler("model", self.cmd_model))
         app.add_handler(CommandHandler("persona", self.cmd_persona))
         app.add_handler(CommandHandler(["history", "stats"], self.cmd_history))
+        app.add_handler(CommandHandler("export", self.cmd_export))
+        app.add_handler(CommandHandler("undo", self.cmd_undo))
 
         # ثبت رویداد دکمه‌های شیشه‌ای
         app.add_handler(CallbackQueryHandler(self.handle_callback))
 
-        # ثبت دریافت پیام متنی
+        # ثبت دریافت پیام متنی و فایل‌های متنی
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text_message))
+        app.add_handler(MessageHandler(filters.Document.ALL, self.handle_document))
 
         self.app = app
         return app
@@ -257,7 +303,11 @@ class TelegramLLMBot:
             "• `/persona` : تغییر سبک پاسخگویی (برنامه‌نویس، علمی، ادبی، و...)\n"
             "• `/persona متن دلخواه` و `/model` : فقط برای مالک ربات 👑\n"
             "• `/history` : مشاهده تعداد پیام‌ها و آمار گفتگوی فعلی\n"
+            "• `/export` : دریافت تاریخچه گفتگو به صورت فایل Markdown\n"
+            "• `/undo` : حذف آخرین نوبت گفتگو (پرسش و پاسخ اخیر)\n"
             "• `/help` : نمایش همین راهنما\n\n"
+            "📎 یک فایل متنی (txt، md، py، json، csv و…) هم می‌توانید بفرستید تا \n"
+            "دربارهٔ محتوایش پاسخ بدهم.\n\n"
             "💡 **نکات کاربردی:**\n"
             "۱. ربات دارای حافظه است؛ یعنی می‌توانید به پیام‌های قبلی ارجاع دهید (مثال: «کد بالا را به پایتون بازنویسی کن»).\n"
             "۲. هر زمان که موضوع صحبت عوض شد، برای عملکرد بهتر از دستور `/new` استفاده کنید.\n"
@@ -367,6 +417,49 @@ class TelegramLLMBot:
         keyboard = [[InlineKeyboardButton("🧹 پاک‌سازی حافظه", callback_data="btn_new_chat")]]
         await self._send_safe_message(update, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
+    async def cmd_export(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """ارسال تاریخچه گفتگو به صورت فایل Markdown."""
+        chat_id = update.effective_chat.id
+        history = self.memory.get_history(chat_id)
+        if not history:
+            await self._send_safe_message(update, "📭 هنوز گفتگویی برای خروجی گرفتن وجود ندارد.")
+            return
+
+        active_model = self.memory.get_model(chat_id, self.settings.model_name)
+        lines = [
+            "# تاریخچه گفتگو\n",
+            f"- شناسهٔ چت: `{chat_id}`",
+            f"- مدل: `{active_model}`",
+            f"- تعداد پیام: {len(history)}\n",
+        ]
+        for msg in history:
+            label = {"user": "👤 کاربر", "assistant": "🤖 دستیار"}.get(msg.role, msg.role)
+            lines.append(f"## {label}\n{msg.content}\n")
+
+        payload = "\n".join(lines).encode("utf-8")
+        try:
+            await self._call_with_retry(
+                update.get_bot().send_document,
+                chat_id=chat_id,
+                document=io.BytesIO(payload),
+                filename=f"chat-{chat_id}.md",
+                caption=f"📄 تاریخچه گفتگو ({len(history)} پیام)",
+            )
+        except Exception as exc:
+            log.error("ارسال فایل تاریخچه ناموفق بود: %s", exc)
+            await self._send_safe_message(update, "❌ ارسال فایل تاریخچه ناموفق بود.")
+
+    async def cmd_undo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """حذف آخرین نوبت گفتگو (پیام کاربر و پاسخ دستیار)."""
+        chat_id = update.effective_chat.id
+        removed = self.memory.remove_last_turn(chat_id)
+        if not removed:
+            await self._send_safe_message(update, "🤷 چیزی برای حذف کردن وجود ندارد.")
+            return
+        await self._send_safe_message(
+            update, f"↩️ آخرین نوبت گفتگو حذف شد ({removed} پیام). حالا می‌توانید پرسش را اصلاح کنید."
+        )
+
     # ---------------------------------------------------------------- دکمه‌های شیشه‌ای
 
     async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -439,25 +532,7 @@ class TelegramLLMBot:
 
         # در گروه‌ها: فقط زمانی پاسخ بده که ربات تگ (منشن) شده باشد یا به پیام ربات ریپلای شده باشد
         if is_group:
-            is_reply_to_bot = (
-                update.message.reply_to_message is not None
-                and update.message.reply_to_message.from_user is not None
-                and update.message.reply_to_message.from_user.id == bot_user.id
-            )
-
-            has_mention = False
-            if bot_username:
-                mention_pattern = rf"@{re.escape(bot_username)}\b"
-                has_mention = bool(re.search(mention_pattern, raw_text, re.IGNORECASE))
-
-            # همچنین بررسی entityهای منشن تلگرام
-            if not has_mention and update.message.entities:
-                for entity in update.message.entities:
-                    if entity.type == constants.MessageEntityType.MENTION:
-                        ent_text = raw_text[entity.offset : entity.offset + entity.length]
-                        if bot_username and ent_text.lstrip("@").lower() == bot_username.lower():
-                            has_mention = True
-                            break
+            is_reply_to_bot, has_mention = self._group_addressing(update, bot_username)
 
             # اگر نه تگ شده و نه ریپلای روی ربات است، پیام گروه را نادیده بگیر
             if not (has_mention or is_reply_to_bot):
@@ -480,6 +555,45 @@ class TelegramLLMBot:
         else:
             user_text = raw_text
 
+        await self._reply_to_text(update, context, chat_id, user_id, user_text, is_group)
+
+    # ---------------------------------------------------------------- فایل و کنترل گفتگو
+
+    def _group_addressing(self, update: Update, bot_username: str) -> tuple[bool, bool]:
+        """آیا پیام ریپلای روی ربات است و آیا ربات منشن شده است؟ (برای گروه‌ها)"""
+        message = update.message
+        if message is None:
+            return False, False
+
+        bot_id = update.get_bot().id
+        reply = message.reply_to_message
+        is_reply_to_bot = bool(
+            reply is not None and reply.from_user is not None and reply.from_user.id == bot_id
+        )
+
+        text = message.text or message.caption or ""
+        has_mention = bool(
+            bot_username and re.search(rf"@{re.escape(bot_username)}\b", text, re.IGNORECASE)
+        )
+        if not has_mention:
+            for entity in message.entities or message.caption_entities or ():
+                if entity.type == constants.MessageEntityType.MENTION:
+                    mention = text[entity.offset : entity.offset + entity.length]
+                    if bot_username and mention.lstrip("@").lower() == bot_username.lower():
+                        has_mention = True
+                        break
+        return is_reply_to_bot, has_mention
+
+    async def _reply_to_text(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        user_id: int | None,
+        user_text: str,
+        is_group: bool,
+    ) -> None:
+        """اعمال سهمیه، قفل چت و فرستادن متن به مدل به صورت جریانی."""
         # سهمیهٔ روزانه: هر پیام واقعی که به مدل می‌رود یک واحد مصرف می‌کند
         if not self.quota.try_consume(user_id):
             log.info("سهمیهٔ روزانهٔ کاربر %s تمام شد (چت %s).", user_id, chat_id)
@@ -495,14 +609,9 @@ class TelegramLLMBot:
         # پیام‌های هم‌زمان یک چت پشت سر هم پردازش می‌شوند تا چند فراخوانی موازی مدل
         # ساخته نشود و ترتیب پرسش/پاسخ در حافظه به‌هم نریزد
         async with self._lock_for(chat_id):
-            # افزودن پیام کاربر به حافظه
             self.memory.add_user_message(chat_id, user_text)
-
-            # دریافت سوابق گفتگو برای ارسال به Ollama
             messages = self.memory.get_messages_for_llm(chat_id)
             active_model = self.memory.get_model(chat_id, self.settings.model_name)
-
-            # تولید پاسخ به صورت جریانی و نمایش تدریجی آن
             await self._stream_reply(
                 update=update,
                 context=context,
@@ -511,6 +620,68 @@ class TelegramLLMBot:
                 messages=messages,
                 active_model=active_model,
             )
+
+    async def handle_document(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """دریافت فایل متنی، استخراج متن و پاسخ دادن مدل دربارهٔ آن."""
+        message = update.message
+        document = message.document if message else None
+        if not document:
+            return
+
+        chat = update.effective_chat
+        chat_id = chat.id
+        is_group = chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
+        bot_username = context.bot.username or ""
+
+        # در گروه فقط با منشن صریح پردازش می‌شود تا ربات به هر فایلی پاسخ ندهد
+        if is_group:
+            _, has_mention = self._group_addressing(update, bot_username)
+            if not has_mention:
+                return
+
+        name = document.file_name or "document.txt"
+        if Path(name).suffix.lower() not in SUPPORTED_DOCUMENT_SUFFIXES:
+            await self._send_safe_message(
+                update,
+                "⚠️ فعلاً فقط فایل‌های متنی پشتیبانی می‌شوند "
+                "(`.txt`, `.md`, `.py`, `.json`, `.csv`, `.log`, `.yaml`, `.html` و…).",
+            )
+            return
+        if document.file_size and document.file_size > MAX_DOCUMENT_BYTES:
+            await self._send_safe_message(update, "⚠️ حجم فایل بیش از ۵ مگابایت است.")
+            return
+
+        try:
+            telegram_file = await context.bot.get_file(document.file_id)
+            raw = bytes(await telegram_file.download_as_bytearray())
+        except Exception as exc:
+            log.warning("دریافت فایل «%s» ناموفق بود: %s", name, exc)
+            await self._send_safe_message(update, "❌ دریافت فایل ناموفق بود؛ دوباره تلاش کنید.")
+            return
+
+        text = _decode_document(raw).strip()
+        if not text:
+            await self._send_safe_message(update, "⚠️ فایل خالی است.")
+            return
+
+        truncated = len(text) > self.settings.max_file_chars
+        if truncated:
+            text = text[: self.settings.max_file_chars]
+
+        question = (message.caption or "").strip() or "این فایل را تحلیل کن و نکات مهمش را بگو."
+        file_block = f"📎 فایل «{name}»:\n```\n{text}\n```"
+        if truncated:
+            file_block += "\n(بخشی از فایل به‌خاطر طول زیاد ارسال شده است.)"
+
+        user = update.effective_user
+        await self._reply_to_text(
+            update,
+            context,
+            chat_id,
+            user.id if user else None,
+            f"{file_block}\n\n{question}",
+            is_group,
+        )
 
     # ---------------------------------------------------------------- پاسخ جریانی (Streaming)
 

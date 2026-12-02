@@ -197,6 +197,32 @@ class MemoryManager:
 
             return formatted
 
+    def get_history(self, chat_id: int) -> list[ChatMessage]:
+        """کپی تاریخچه پیام‌های چت (برای خروجی گرفتن به صورت فایل)."""
+        with self._lock:
+            session = self._sessions.get(chat_id)
+            return list(session.messages) if session else []
+
+    def remove_last_turn(self, chat_id: int) -> int:
+        """حذف آخرین نوبت گفتگو (پیام کاربر و پاسخ دستیار)؛ تعداد پیام‌های حذف‌شده."""
+        with self._lock:
+            session = self._sessions.get(chat_id)
+            if not session or not session.messages:
+                return 0
+
+            removed = 0
+            if session.messages[-1].role == "assistant":
+                session.messages.pop()
+                removed += 1
+            if session.messages and session.messages[-1].role == "user":
+                session.messages.pop()
+                removed += 1
+
+            if removed:
+                session.updated_at = datetime.now(timezone.utc).isoformat()
+                self._save()
+            return removed
+
     def get_stats(self, chat_id: int) -> dict:
         """دریافت وضعیت و آمار گفتگوی فعلی کاربر."""
         with self._lock:

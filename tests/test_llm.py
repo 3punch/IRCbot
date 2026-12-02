@@ -16,6 +16,7 @@ from src.llm import (
     get_available_models,
     iter_ollama_deltas,
     iter_openai_sse_deltas,
+    ollama_stats,
     stream_generate,
     strip_thinking_partial,
 )
@@ -306,3 +307,132 @@ async def test_stream_ollama_model_not_found(monkeypatch):
                 keep_alive="2h",
             )
         ]
+
+
+# ---------------------------------------------------------------- ای‌جنت‌های رفع‌شده
+
+
+@pytest.mark.asyncio
+async def test_iter_ollama_deltas_skips_non_dict_json():
+    # یک سطر JSON معتبر ولی غیر از dictionary (مثل آرایه) نباید کل جریان را بشکند
+    lines = [
+        "[1,2,3]",
+        '"رشتهٔ ساده"',
+        "42",
+        '{"message": {"content": "سلام"}}',
+    ]
+    deltas = [delta async for delta in iter_ollama_deltas(_as_lines(lines))]
+    assert deltas == ["سلام"]
+
+
+@pytest.mark.asyncio
+async def test_iter_openai_sse_deltas_skips_malformed_choices():
+    lines = [
+        "data: [bad json",
+        "data: [1,2]",
+        'data: {"choices": "not-a-list"}',
+        'data: {"choices": [{"delta": null}]}',
+        'data: {"choices": [{"delta": {"content": "درود"}}]}',
+    ]
+    deltas = [delta async for delta in iter_openai_sse_deltas(_as_lines(lines))]
+    assert deltas == ["درود"]
+
+
+def test_ollama_stats_tolerates_null_fields():
+    # اولاما در بعضی حالت‌ها فیلدهای آماری را null برمی‌گرداند؛ قبلاً TypeError می‌داد
+    stats = ollama_stats({"total_duration": None, "prompt_eval_count": None, "eval_count": None})
+    assert stats == {
+        "total_duration_ms": 0,
+        "prompt_eval_count": 0,
+        "eval_count": 0,
+        "tokens_per_sec": 0.0,
+    }
+
+
+def test_ollama_stats_computes_tokens_per_sec():
+    stats = ollama_stats({"eval_count": 100, "eval_duration": 2_000_000_000})
+    assert stats["tokens_per_sec"] == 50.0
+
+
+@pytest.mark.asyncio
+async def test_chat_generate_with_null_stats_does_not_crash():
+    mock_response_data = {
+        "message": {"role": "assistant", "content": "پاسخ"},
+        "total_duration": None,
+        "prompt_eval_count": None,
+        "eval_count": None,
+    }
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = httpx.Response(200, json=mock_response_data)
+        answer, thinking, stats = await chat_generate(
+            host="http://localhost:11434",
+            model="qwen2.5:14b",
+            messages=[{"role": "user", "content": "سلام"}],
+        )
+    assert answer == "پاسخ"
+    assert stats["total_duration_ms"] == 0
+
+
+@pytest.mark.asyncio
+async def test_chat_generate_api_malformed_response_raises_llm_error():
+    # ساختار غیرمنتظرهٔ پاسخ ابری باید LLMError روشن بدهد
+    # (خود chat_generate طبق طراحی به Ollama محلی برمی‌گردد)
+    from src.llm import chat_generate_api
+
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = httpx.Response(200, json={"unexpected": "structure"})
+        with pytest.raises(LLMError):
+            await chat_generate_api(
+                base_url="https://api.example.com/v1",
+                api_key="gsk_test",
+                model="test-model",
+                messages=[{"role": "user", "content": "سلام"}],
+            )
+
+
+@pytest.mark.asyncio
+async def test_iter_ollama_deltas_captures_done_chunk_meta():
+    lines = [
+        '{"message": {"content": "سلام"}}',
+        '{"done": true, "eval_count": 42, "eval_duration": 1000000000}',
+    ]
+    meta: dict = {}
+    deltas = [d async for d in iter_ollama_deltas(_as_lines(lines), meta)]
+    assert deltas == ["سلام"]
+    assert meta == {"eval_count": 42, "eval_duration": 1_000_000_000}
+
+
+@pytest.mark.asyncio
+async def test_iter_openai_sse_deltas_captures_usage():
+    lines = [
+        'data: {"choices": [{"delta": {"content": "سلام"}}]}',
+        'data: {"choices": [], "usage": {"completion_tokens": 7}}',
+        "data: [DONE]",
+    ]
+    meta: dict = {}
+    deltas = [d async for d in iter_openai_sse_deltas(_as_lines(lines), meta)]
+    assert deltas == ["سلام"]
+    assert meta == {"eval_count": 7}
+
+
+def test_to_openai_messages_converts_ollama_style_images():
+    from src.llm import _to_openai_messages
+
+    messages = [
+        {"role": "system", "content": "پرامپت"},
+        {"role": "user", "content": "این چیه؟", "images": ["QUJD"]},
+    ]
+    converted = _to_openai_messages(messages)
+    assert converted[0] == {"role": "system", "content": "پرامپت"}
+    assert converted[1]["role"] == "user"
+    parts = converted[1]["content"]
+    assert parts[0] == {"type": "text", "text": "این چیه؟"}
+    assert parts[1]["type"] == "image_url"
+    assert parts[1]["image_url"]["url"] == "data:image/jpeg;base64,QUJD"
+
+
+def test_to_openai_messages_passes_text_through():
+    from src.llm import _to_openai_messages
+
+    messages = [{"role": "user", "content": "سلام"}]
+    assert _to_openai_messages(messages) == messages

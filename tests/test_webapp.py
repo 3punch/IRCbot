@@ -1,0 +1,301 @@
+"""تست‌های داشبورد وب (FastAPI TestClient)."""
+
+from unittest.mock import AsyncMock, patch
+
+from fastapi.testclient import TestClient
+
+from src.webapp import WEB_CHAT_ID, _demo_response, _tokens_per_sec, create_app
+
+
+def _client(sample_settings, memory_manager, **settings_update):
+    settings = sample_settings
+    if settings_update:
+        settings = sample_settings.model_copy(update=settings_update)
+    return TestClient(create_app(settings, memory_manager))
+
+
+def _sse_events(text: str) -> list[dict]:
+    """استخراج رویدادهای data: از خروجی خام SSE."""
+    import json
+
+    events = []
+    for block in text.split("\n\n"):
+        block = block.strip()
+        if block.startswith("data:"):
+            events.append(json.loads(block[len("data:") :].strip()))
+    return events
+
+
+def test_index_serves_dashboard(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    response = client.get("/")
+    assert response.status_code == 200
+    assert "IRCbot" in response.text
+    assert "persona-grid" in response.text
+
+
+def test_status_reports_model_and_demo_mode(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    with patch("src.webapp._probe_ollama", AsyncMock(return_value=False)):
+        response = client.get("/api/status")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["model"] == sample_settings.model_name
+    assert body["ollama_ok"] is False
+    assert body["demo_mode"] is True
+    assert body["persona"]["id"] == "general"
+
+
+def test_chat_streams_real_model_answer(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+
+    async def fake_stream(**kwargs):
+        meta = kwargs.get("meta")
+        if isinstance(meta, dict):
+            meta["eval_count"] = 10
+            meta["eval_duration"] = 1_000_000_000
+        yield "سلام "
+        yield "دنیا!"
+
+    with patch("src.webapp.stream_generate", fake_stream):
+        response = client.post("/api/chat", json={"message": "سلام"})
+
+    assert response.status_code == 200
+    events = _sse_events(response.text)
+    types = [e["type"] for e in events]
+    assert types == ["delta", "delta", "done"]
+    assert events[0]["text"] == "سلام "
+    done = events[-1]
+    assert done["demo"] is False
+    assert done["tokens_per_sec"] == 10.0
+
+    # پرسش و پاسخ باید در حافظهٔ چت وب ثبت شده باشند
+    history = memory_manager.get_history(WEB_CHAT_ID)
+    assert [m.role for m in history] == ["user", "assistant"]
+    assert history[-1].content == "سلام دنیا!"
+
+
+def test_chat_falls_back_to_demo_when_model_down(sample_settings, memory_manager, monkeypatch):
+    monkeypatch.setattr("src.webapp.DEMO_CHUNK_DELAY", 0.0)
+    client = _client(sample_settings, memory_manager)
+
+    with patch("src.webapp.stream_generate", side_effect=ConnectionError("no ollama")):
+        response = client.post("/api/chat", json={"message": "سلام"})
+
+    assert response.status_code == 200
+    events = _sse_events(response.text)
+    assert events[-1]["type"] == "done"
+    assert events[-1]["demo"] is True
+    full_text = "".join(e["text"] for e in events if e["type"] == "delta")
+    assert "IRCbot" in full_text
+
+    # پاسخ نمایشی هم باید در حافظه بماند تا گفتگو پیوسته باشد
+    history = memory_manager.get_history(WEB_CHAT_ID)
+    assert len(history) == 2
+    assert history[0].content == "سلام"
+
+
+def test_chat_rejects_empty_and_oversize_messages(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    assert client.post("/api/chat", json={"message": "  "}).status_code == 400
+    assert client.post("/api/chat", json={"message": "ا" * 8001}).status_code == 400
+    # پیام رد شده نباید در حافظه بماند
+    assert memory_manager.get_history(WEB_CHAT_ID) == []
+
+
+def test_facts_crud(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+
+    added = client.post("/api/facts", json={"fact": "اسم من سارا است"})
+    assert added.status_code == 200
+    assert added.json()["status"] == "added"
+
+    duplicate = client.post("/api/facts", json={"fact": "اسم من سارا است"})
+    assert duplicate.json()["status"] == "duplicate"
+
+    sessions = client.get("/api/sessions").json()
+    web = next(s for s in sessions if s["chat_id"] == WEB_CHAT_ID)
+    assert web["facts"] == ["اسم من سارا است"]
+
+    deleted = client.delete("/api/facts/1")
+    assert deleted.status_code == 200
+    assert deleted.json()["removed"] == "اسم من سارا است"
+    assert client.get("/api/sessions").json()[0]["facts"] == []
+
+    assert client.delete("/api/facts/9").status_code == 404
+
+
+def test_clear_keeps_persistent_facts(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    client.post("/api/facts", json={"fact": "ماندگار"})
+    memory_manager.add_user_message(WEB_CHAT_ID, "سلام")
+
+    cleared = client.post("/api/clear")
+    assert cleared.status_code == 200
+    assert cleared.json()["facts_kept"] == ["ماندگار"]
+    assert memory_manager.get_history(WEB_CHAT_ID) == []
+
+
+def test_persona_switch_and_validation(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+
+    ok = client.post("/api/persona", json={"persona_id": "joker"})
+    assert ok.status_code == 200
+    assert memory_manager.get_or_create_session(WEB_CHAT_ID).persona_id == "joker"
+
+    bad = client.post("/api/persona", json={"persona_id": "nonexistent"})
+    assert bad.status_code == 400
+
+
+def test_history_and_export(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    memory_manager.add_user_message(WEB_CHAT_ID, "سلام")
+    memory_manager.add_assistant_message(WEB_CHAT_ID, "درود!")
+
+    history = client.get("/api/history").json()
+    assert [m["role"] for m in history] == ["user", "assistant"]
+
+    exported = client.get("/api/export")
+    assert exported.status_code == 200
+    assert "attachment" in exported.headers["content-disposition"]
+    assert "درود!" in exported.text
+
+
+def test_token_auth_protects_api(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager, web_token="secret")
+
+    assert client.get("/api/status").status_code == 401
+    assert client.get("/api/status", headers={"X-Web-Token": "secret"}).status_code == 200
+    # صفحهٔ اصلی همیشه باز است تا فرم توکن نمایش داده شود
+    assert client.get("/").status_code == 200
+
+
+def test_tokens_per_sec_variants():
+    assert _tokens_per_sec({"eval_count": 100, "eval_duration": 2_000_000_000}, 99) == 50.0
+    assert _tokens_per_sec({"eval_count": 40}, 4.0) == 10.0
+    assert _tokens_per_sec({}, 1.0) == 0.0
+    assert _tokens_per_sec({"eval_count": 0}, 1.0) == 0.0
+
+
+def test_demo_response_keyword_selection():
+    assert "IRCbot" in _demo_response("سلام!")
+    assert "```python" in _demo_response("یه کد پایتون بنویس")
+    assert "حالت نمایشی" in _demo_response("هوا چطوره؟")
+
+
+# ============================================================ مزاج در وب
+def test_moods_endpoints(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+
+    data = client.get("/api/moods").json()
+    assert data["current"]["id"] == "none"
+    assert len(data["available"]) >= 5
+
+    ok = client.post("/api/mood", json={"mood_id": "poetic"})
+    assert ok.status_code == 200
+    assert memory_manager.get_mood(WEB_CHAT_ID) == "poetic"
+
+    rnd = client.post("/api/mood", json={"mood_id": "random"})
+    assert rnd.status_code == 200
+    assert rnd.json()["id"] != "none"
+
+    bad = client.post("/api/mood", json={"mood_id": "namresh"})
+    assert bad.status_code == 400
+
+
+# ============================================================ پایگاه دانش در وب
+def test_knowledge_endpoints(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+
+    assert client.get("/api/knowledge").json()["chunks"] == 0
+
+    added = client.post(
+        "/api/knowledge", json={"text": "داکر کانتینرها را مدیریت می‌کند.", "source": "داکر"}
+    )
+    assert added.status_code == 200
+    assert added.json()["added"] >= 1
+
+    search = client.post("/api/knowledge/search", json={"query": "کانتینر داکر"})
+    results = search.json()["results"]
+    assert results and results[0]["source"] == "داکر"
+
+    # httpx مستقیماً بدنه به DELETE نمی‌دهد؛ از request عمومی استفاده می‌کنیم
+    cleared = client.request("DELETE", "/api/knowledge", json={"source": "داکر"})
+    assert cleared.status_code == 200
+    assert cleared.json()["chunks"] == 0
+
+
+def test_knowledge_rejects_empty_inputs(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    assert client.post("/api/knowledge", json={"text": "  "}).status_code == 400
+    assert client.post("/api/knowledge/search", json={"query": ""}).status_code == 400
+
+
+def test_chat_uses_rag_context_when_kb_populated(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    client.post("/api/knowledge", json={"text": "پایتون برای علم داده عالی است.", "source": "داده"})
+
+    captured: dict = {}
+
+    async def fake_stream(**kwargs):
+        captured.update(kwargs)
+        yield "پاسخ"
+
+    with patch("src.webapp.stream_generate", fake_stream):
+        response = client.post("/api/chat", json={"message": "علم داده با چی خوبه؟"})
+
+    assert response.status_code == 200
+    messages = captured["messages"]
+    assert messages[1]["role"] == "system"
+    assert "علم داده" in messages[1]["content"]
+    # تاریخچه باید پرسش خام را نگه دارد نه زمینهٔ الصاقی
+    history = memory_manager.get_history(WEB_CHAT_ID)
+    assert history[0].content == "علم داده با چی خوبه؟"
+
+
+# ============================================================ صدا در وب
+def test_tts_endpoint_requires_api_key(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    response = client.post("/api/tts", json={"text": "سلام"})
+    # بدون API_KEY → AudioError → 424
+    assert response.status_code == 424
+
+
+def test_tts_endpoint_returns_audio(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager, api_key="sk-test")
+    with patch("src.webapp.synthesize_speech", AsyncMock(return_value=b"MP3")):
+        response = client.post("/api/tts", json={"text": "سلام"})
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/mpeg"
+    assert response.content == b"MP3"
+
+
+def test_stt_endpoint_rejects_empty_body(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager, api_key="sk-test")
+    response = client.post("/api/stt", content=b"")
+    assert response.status_code == 400
+
+
+def test_stt_endpoint_returns_text(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager, api_key="sk-test")
+    with patch("src.webapp.transcribe_audio", AsyncMock(return_value="سلام از میکروفون")):
+        response = client.post("/api/stt?filename=voice.webm", content=b"webm-bytes")
+    assert response.status_code == 200
+    assert response.json()["text"] == "سلام از میکروفون"
+
+
+# ============================================================ خلاصه‌سازی خودکار در وب
+def test_web_chat_triggers_auto_summarize(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+
+    async def fake_stream(**kwargs):
+        yield "پاسخ"
+
+    with (
+        patch("src.webapp.stream_generate", fake_stream),
+        patch("src.webapp.summarize_conversation", AsyncMock(return_value=None)) as mock_sum,
+    ):
+        response = client.post("/api/chat", json={"message": "سلام"})
+
+    assert response.status_code == 200
+    mock_sum.assert_awaited_once()

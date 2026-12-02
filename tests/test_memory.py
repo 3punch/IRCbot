@@ -132,3 +132,189 @@ def test_remove_last_turn_drops_user_and_assistant(memory_manager):
     assert memory_manager.get_stats(1)["messages_count"] == 0
     # روی حافظه خالی نباید خطا بدهد
     assert memory_manager.remove_last_turn(1) == 0
+
+
+def test_pop_last_user_message_removes_only_dangling_user(memory_manager):
+    memory_manager.add_user_message(1, "پرسش بی‌پاسخ")
+    assert memory_manager.pop_last_user_message(1) is True
+    assert memory_manager.get_stats(1)["messages_count"] == 0
+    # پیام دوم باید حذف نشود؛ آخرین پیام کاربر نیست
+    memory_manager.add_user_message(1, "پرسش")
+    memory_manager.add_assistant_message(1, "پاسخ")
+    assert memory_manager.pop_last_user_message(1) is False
+    assert memory_manager.get_stats(1)["messages_count"] == 2
+    # روی چت ناشناخته هم نباید خطا بدهد
+    assert memory_manager.pop_last_user_message(999) is False
+
+
+def test_sessions_beyond_max_saved_are_evicted(temp_state_dir):
+    import json
+
+    # ابتدا بدون سقف، سپس با فعال‌کردن سقف و زمان‌های متمایز برای قطعیت تست
+    manager = MemoryManager(state_dir=temp_state_dir, max_turns=5, max_saved_sessions=0)
+    for i in range(6):
+        manager.add_user_message(1000 + i, f"پیام {i}")
+        manager._sessions[1000 + i].updated_at = f"2026-01-{10 + i:02d}T00:00:00+00:00"
+
+    manager.max_saved_sessions = 3
+    manager._save()
+
+    # سه نشست آخر باید بمانند و قدیمی‌ترین‌ها حذف شوند
+    assert set(manager._sessions) == {1003, 1004, 1005}
+    with open(manager.file_path, encoding="utf-8") as f:
+        saved = json.load(f)
+    assert len(saved) == 3
+
+
+def test_default_persona_applies_to_new_sessions(temp_state_dir):
+    # پیش از رفع باگ، تنظیم DEFAULT_PERSONA هرگز به نشست‌ها منتقل نمی‌شد
+    manager = MemoryManager(state_dir=temp_state_dir, max_turns=5, default_persona="coder")
+    session = manager.get_or_create_session(4242)
+    assert session.persona_id == "coder"
+
+    messages = manager.get_messages_for_llm(4242)
+    assert "مهندس" in messages[0]["content"] or "نرم‌افزار" in messages[0]["content"]
+
+    # نامعتبر بودن شخصیت باید به general برگردد، نه کرش
+    fallback = MemoryManager(
+        state_dir=temp_state_dir, max_turns=5, default_persona="no-such-persona"
+    )
+    assert fallback.default_persona == "general"
+
+
+# ============================================================ حافظهٔ ماندگار (real facts)
+def test_add_fact_and_get_facts(memory_manager):
+    chat_id = 4242
+    assert memory_manager.add_fact(chat_id, "من پایتونی‌ام") == "added"
+    assert memory_manager.add_fact(chat_id, "تهران را دوست دارم") == "added"
+    assert memory_manager.get_facts(chat_id) == ["من پایتونی‌ام", "تهران را دوست دارم"]
+
+
+def test_add_duplicate_fact_is_rejected(memory_manager):
+    chat_id = 4243
+    memory_manager.add_fact(chat_id, "زبانم فارسی است")
+    assert memory_manager.add_fact(chat_id, "زبانم فارسی است") == "duplicate"
+    assert memory_manager.get_facts(chat_id) == ["زبانم فارسی است"]
+
+
+def test_add_fact_respects_max(memory_manager):
+    chat_id = 4244
+    for i in range(20):
+        assert memory_manager.add_fact(chat_id, f"واقعیت {i}") == "added"
+    assert memory_manager.add_fact(chat_id, "واقعیت ۲۱") == "full"
+
+
+def test_forget_fact_by_number(memory_manager):
+    chat_id = 4245
+    memory_manager.add_fact(chat_id, "اولی")
+    memory_manager.add_fact(chat_id, "دومی")
+    removed = memory_manager.forget_fact(chat_id, "1")
+    assert removed == "اولی"
+    assert memory_manager.get_facts(chat_id) == ["دومی"]
+
+
+def test_forget_fact_by_exact_text_and_missing(memory_manager):
+    chat_id = 4246
+    memory_manager.add_fact(chat_id, "متن دقیق")
+    assert memory_manager.forget_fact(chat_id, "متن دقیق") == "متن دقیق"
+    assert memory_manager.get_facts(chat_id) == []
+    assert memory_manager.forget_fact(chat_id, "۹۹") is None
+
+
+def test_facts_are_injected_into_llm_system_prompt(memory_manager):
+    chat_id = 4247
+    memory_manager.add_user_message(chat_id, "سلام")
+    memory_manager.add_fact(chat_id, "کاربرگیاه‌خوار است")
+    messages = memory_manager.get_messages_for_llm(chat_id)
+    system_text = messages[0]["content"]
+    assert "گیاه‌خوار است" in system_text
+
+
+def test_facts_persist_across_reload(temp_state_dir):
+    # add_fact خودش روی دیسک ذخیره می‌کند؛ بارگذاری مجدد باید آن را برگرداند
+    manager_a = MemoryManager(state_dir=temp_state_dir, max_turns=5)
+    manager_a.add_fact(777, "واقعیتِ ماندگار")
+
+    manager_b = MemoryManager(state_dir=temp_state_dir, max_turns=5)
+    assert manager_b.get_facts(777) == ["واقعیتِ ماندگار"]
+
+
+def test_facts_survive_session_clear(memory_manager):
+    # /new حافظهٔ گفتگو را پاک می‌کند اما واقعیت‌های ماندگار باید بمانند
+    chat_id = 4248
+    memory_manager.add_user_message(chat_id, "سلام")
+    memory_manager.add_fact(chat_id, "ماندگار")
+    memory_manager.clear(chat_id)
+    assert memory_manager.get_facts(chat_id) == ["ماندگار"]
+    assert memory_manager.get_stats(chat_id)["turns"] == 0
+
+
+# ============================================================ مزاج و خلاصه (Mood & Summary)
+def test_mood_defaults_to_none_and_is_settable(memory_manager):
+    chat_id = 6100
+    assert memory_manager.get_mood(chat_id) == "none"
+    resolved = memory_manager.set_mood(chat_id, "poetic")
+    assert resolved == "poetic"
+    assert memory_manager.get_mood(chat_id) == "poetic"
+
+
+def test_set_mood_invalid_falls_back_to_none(memory_manager):
+    chat_id = 6101
+    assert memory_manager.set_mood(chat_id, "چاپلوس") == "none"
+    assert memory_manager.get_mood(chat_id) == "none"
+
+
+def test_mood_injected_into_system_prompt(memory_manager):
+    chat_id = 6102
+    memory_manager.set_mood(chat_id, "storyteller")
+    memory_manager.add_user_message(chat_id, "سلام")
+    system_text = memory_manager.get_messages_for_llm(chat_id)[0]["content"]
+    assert "قصه" in system_text
+
+
+def test_mood_persists_across_reload(temp_state_dir):
+    manager_a = MemoryManager(state_dir=temp_state_dir, max_turns=5)
+    manager_a.set_mood(888, "noir")
+
+    manager_b = MemoryManager(state_dir=temp_state_dir, max_turns=5)
+    assert manager_b.get_mood(888) == "noir"
+
+
+def test_summary_set_get_and_prompt_injection(memory_manager):
+    chat_id = 6103
+    assert memory_manager.get_summary(chat_id) == ""
+    memory_manager.set_summary(chat_id, "کاربر درباره پروژه‌اش پرسید.")
+    memory_manager.add_user_message(chat_id, "بعدش؟")
+    system_text = memory_manager.get_messages_for_llm(chat_id)[0]["content"]
+    assert "خلاصهٔ گفتگوهای گذشته" in system_text
+    assert "پروژه‌اش" in system_text
+
+
+def test_get_condensable_messages_removes_old_keeps_recent(memory_manager):
+    chat_id = 6104
+    for i in range(10):
+        memory_manager.add_user_message(chat_id, f"پیام {i}")
+    condensable = memory_manager.get_condensable_messages(chat_id, keep_recent=4)
+    assert len(condensable) == 6
+    assert condensable[0].content == "پیام 0"
+    # پیام‌های قدیمی حذف شده و ۴ آخر مانده‌اند
+    remaining = memory_manager.get_history(chat_id)
+    assert len(remaining) == 4
+    assert remaining[-1].content == "پیام 9"
+
+
+def test_get_condensable_below_keep_recent_is_noop(memory_manager):
+    chat_id = 6105
+    memory_manager.add_user_message(chat_id, "یکی")
+    assert memory_manager.get_condensable_messages(chat_id, keep_recent=4) == []
+    assert len(memory_manager.get_history(chat_id)) == 1
+
+
+def test_clear_keeps_mood_and_summary(memory_manager):
+    chat_id = 6106
+    memory_manager.set_mood(chat_id, "energetic")
+    memory_manager.set_summary(chat_id, "خلاصه")
+    memory_manager.add_user_message(chat_id, "سلام")
+    memory_manager.clear(chat_id)
+    assert memory_manager.get_mood(chat_id) == "energetic"
+    assert memory_manager.get_summary(chat_id) == "خلاصه"

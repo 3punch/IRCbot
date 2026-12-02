@@ -44,8 +44,17 @@ class Settings(BaseSettings):
     api_base_url: str = Field(default="https://api.groq.com/openai/v1", alias="API_BASE_URL")
     api_model: str = Field(default="llama-3.3-70b-versatile", alias="API_MODEL")
 
+    # مدل بینایی (vision) برای تحلیل عکس‌ها؛ خالی = از مدل فعال استفاده می‌شود
+    # (مدل باید از vision پشتیبانی کند، مانند llava یا qwen2.5-vl)
+    vision_model: str = Field(default="", alias="VISION_MODEL")
+    # نمایش سرعت تولید توکن در پایان پاسخ‌های جریانی
+    show_speed_stats: bool = Field(default=True, alias="SHOW_SPEED_STATS")
+
     # حافظه گفتگو
     max_history_turns: int = Field(default=15, ge=1, le=100, alias="MAX_HISTORY_TURNS")
+    # سقف تعداد نشست‌هایی که روی دیسک نگه داشته می‌شوند؛ مازاد بر آن،
+    # نشست‌های کم‌کارآمدترین حذف می‌شوند تا فایل حافظه بی‌حد رشد نکند (۰ = بدون سقف)
+    max_saved_sessions: int = Field(default=5000, ge=0, alias="MAX_SAVED_SESSIONS")
 
     # حداکثر کاراکتر استخراج‌شده از فایل متنی که به مدل فرستاده می‌شود
     max_file_chars: int = Field(default=6000, ge=500, le=40000, alias="MAX_FILE_CHARS")
@@ -72,7 +81,7 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
     # مدت زمان اجرای ربات به دقیقه (صفر = بدون محدودیت، برای اجرای ۲۴ ساعته روی GitHub Actions)
-    run_duration_minutes: float = Field(default=0.0, alias="RUN_DURATION_MINUTES")
+    run_duration_minutes: float = Field(default=0.0, ge=0.0, alias="RUN_DURATION_MINUTES")
 
     # تنظیمات کلاینت IRC
     irc_enabled: bool = Field(default=False, alias="IRC_ENABLED")
@@ -82,6 +91,32 @@ class Settings(BaseSettings):
     irc_nickname: str = Field(default="IRCAIBot", alias="IRC_NICKNAME")
     # استفاده از TLS برای اتصال IRC (برای Libera.Chat معمولاً پورت 6697)
     irc_use_tls: bool = Field(default=False, alias="IRC_USE_TLS")
+    # نام‌های مستعار مجاز در IRC، جداشده با کاما؛ خالی = ربات IRC برای همه باز است
+    irc_allowed_nicks: str = Field(default="", alias="IRC_ALLOWED_NICKS")
+
+    # داشبورد وب (چت مرورگری + مدیریت نشست‌ها و حافظه)
+    web_host: str = Field(default="0.0.0.0", alias="WEB_HOST")
+    web_port: int = Field(default=8080, ge=1, le=65535, alias="WEB_PORT")
+    # توکن محافظ داشبورد؛ خالی = بدون احراز هویت (فقط استفادهٔ شخصی/محلی)
+    web_token: str = Field(default="", alias="WEB_TOKEN")
+
+    # [خلاصه‌سازی خودکار] فشرده‌سازی تاریخچهٔ بلند به‌جای بریدنِ کور
+    auto_summarize: bool = Field(default=True, alias="AUTO_SUMMARIZE")
+    # آستانهٔ تعداد پیام که بالاتر از آن، قدیمی‌ها خلاصه می‌شوند
+    summarize_threshold: int = Field(default=16, ge=4, le=200, alias="SUMMARIZE_THRESHOLD")
+    # تعداد پیام‌های آخر که همیشه دست‌نخورده می‌مانند
+    summarize_keep_recent: int = Field(default=6, ge=2, le=50, alias="SUMMARIZE_KEEP_RECENT")
+
+    # [پایگاه دانش RAG] ایندکس فایل‌ها و جست‌وجوی معنایی (TF-IDF محلی)
+    rag_enabled: bool = Field(default=True, alias="RAG_ENABLED")
+    rag_chunk_size: int = Field(default=1200, ge=200, le=8000, alias="RAG_CHUNK_SIZE")
+    rag_top_k: int = Field(default=3, ge=1, le=10, alias="RAG_TOP_K")
+
+    # [صدا] مدل‌های STT/TTS سازگار با OpenAI (نیازمند API_KEY)
+    stt_model: str = Field(default="whisper-1", alias="STT_MODEL")
+    tts_model: str = Field(default="tts-1", alias="TTS_MODEL")
+    # صدای TTS: alloy, echo, fable, onyx, nova, shimmer
+    tts_voice: str = Field(default="alloy", alias="TTS_VOICE")
 
     @field_validator("ollama_host")
     @classmethod

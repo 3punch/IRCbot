@@ -11,7 +11,11 @@ services:
       - ollama_data:/root/.ollama
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      # ایمیج رسمی ollama هیچ curl ندارد؛ بررسی با curl همیشه شکست می‌خورد
+      # (کانتینر unhealthy و سرویس بات به‌خاطر service_healthy هرگز بالا نمی‌آید).
+      # دستور ollama در خود ایمیج هست و تنها وقتی موفق بیرون می‌آید که
+      # سرور واقعاً پاسخ بدهد.
+      test: ["CMD-SHELL", "ollama list > /dev/null 2>&1 || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5

@@ -1,0 +1,108 @@
+"""تست‌های ماژول صدا (STT/TTS) با httpx ماک‌شده."""
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+
+from src.audio import AudioError, synthesize_speech, transcribe_audio
+
+
+def _mock_client(response=None, side_effect=None):
+    """ماکِ httpx.AsyncClient به‌عنوان management context ناهمگام."""
+    mock_cls = MagicMock()
+    instance = MagicMock()
+    instance.__aenter__ = AsyncMock(return_value=instance)
+    instance.__aexit__ = AsyncMock(return_value=False)
+    instance.post = AsyncMock(return_value=response, side_effect=side_effect)
+    mock_cls.return_value = instance
+    return mock_cls, instance
+
+
+def _ok_response(payload=None, content=b"", status=200):
+    response = MagicMock()
+    response.status_code = status
+    if payload is not None:
+        response.json.return_value = payload
+    response.content = content
+    return response
+
+
+# ---------------------------------------------------------------- STT
+@pytest.mark.asyncio
+async def test_transcribe_success():
+    mock_cls, _ = _mock_client(response=_ok_response(payload={"text": "سلام، حالت چطور؟"}))
+    with patch("src.audio.httpx.AsyncClient", mock_cls):
+        text = await transcribe_audio(api_key="k", audio_bytes=b"ogg-bytes")
+    assert text == "سلام، حالت چطور؟"
+
+
+@pytest.mark.asyncio
+async def test_transcribe_without_api_key_raises():
+    with pytest.raises(AudioError, match="API_KEY"):
+        await transcribe_audio(api_key="", audio_bytes=b"x")
+
+
+@pytest.mark.asyncio
+async def test_transcribe_http_error_raises():
+    mock_cls, _ = _mock_client(response=_ok_response(status=500))
+    with patch("src.audio.httpx.AsyncClient", mock_cls):
+        with pytest.raises(AudioError, match="500"):
+            await transcribe_audio(api_key="k", audio_bytes=b"x")
+
+
+@pytest.mark.asyncio
+async def test_transcribe_network_error_raises():
+    mock_cls, _ = _mock_client(side_effect=httpx.ConnectError("down"))
+    with patch("src.audio.httpx.AsyncClient", mock_cls):
+        with pytest.raises(AudioError, match="ارتباط"):
+            await transcribe_audio(api_key="k", audio_bytes=b"x")
+
+
+@pytest.mark.asyncio
+async def test_transcribe_empty_text_raises():
+    mock_cls, _ = _mock_client(response=_ok_response(payload={"text": "  "}))
+    with patch("src.audio.httpx.AsyncClient", mock_cls):
+        with pytest.raises(AudioError, match="گفتاری"):
+            await transcribe_audio(api_key="k", audio_bytes=b"x")
+
+
+# ---------------------------------------------------------------- TTS
+@pytest.mark.asyncio
+async def test_synthesize_success():
+    mock_cls, instance = _mock_client(response=_ok_response(content=b"MP3-DATA"))
+    with patch("src.audio.httpx.AsyncClient", mock_cls):
+        audio = await synthesize_speech(api_key="k", text="سلام دنیا")
+    assert audio == b"MP3-DATA"
+    # فراخوانی با بدنهٔ JSON درست انجام شده باشد
+    call = instance.post.call_args
+    assert call.args[0].endswith("/audio/speech")
+    assert call.kwargs["json"]["input"] == "سلام دنیا"
+
+
+@pytest.mark.asyncio
+async def test_synthesize_without_api_key_raises():
+    with pytest.raises(AudioError, match="API_KEY"):
+        await synthesize_speech(api_key="", text="سلام")
+
+
+@pytest.mark.asyncio
+async def test_synthesize_empty_text_raises():
+    with pytest.raises(AudioError, match="متنی"):
+        await synthesize_speech(api_key="k", text="   ")
+
+
+@pytest.mark.asyncio
+async def test_synthesize_http_error_raises():
+    mock_cls, _ = _mock_client(response=_ok_response(status=429))
+    with patch("src.audio.httpx.AsyncClient", mock_cls):
+        with pytest.raises(AudioError, match="429"):
+            await synthesize_speech(api_key="k", text="سلام")
+
+
+@pytest.mark.asyncio
+async def test_synthesize_empty_audio_raises():
+    mock_cls, _ = _mock_client(response=_ok_response(content=b""))
+    with patch("src.audio.httpx.AsyncClient", mock_cls):
+        with pytest.raises(AudioError, match="خالی"):
+            await synthesize_speech(api_key="k", text="سلام")

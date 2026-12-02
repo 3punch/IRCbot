@@ -30,6 +30,16 @@ def parse_ids(raw: str) -> frozenset[int]:
     return frozenset(ids)
 
 
+def parse_nicks(raw: str) -> frozenset[str]:
+    """تبدیل رشته‌ای مثل «Ali, bob» به مجموعه نام‌های مستعار IRC با حروف کوچک.
+
+    IRC شناسهٔ عددی ندارد؛ کنترل دسترسی با نام مستعار (case-insensitive) انجام می‌شود.
+    """
+    return frozenset(
+        token.strip().lower() for token in _ID_SEPARATOR.split(raw or "") if token.strip()
+    )
+
+
 @dataclass(frozen=True)
 class AccessPolicy:
     """قواعد مجاز بودن کاربر/چت و اینکه چه کسی مالک ربات است."""

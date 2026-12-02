@@ -73,8 +73,14 @@ def strip_thinking_partial(raw_text: str) -> str:
     return extract_thinking(raw_text)[1].replace(_CLOSE_THINK_TAG, "")
 
 
-async def iter_ollama_deltas(lines: AsyncIterator[str]) -> AsyncIterator[str]:
-    """استخراج تکه‌های متن از جریان NDJSON پاسخ اولاما."""
+async def iter_ollama_deltas(
+    lines: AsyncIterator[str], meta: dict[str, Any] | None = None
+) -> AsyncIterator[str]:
+    """استخراج تکه‌های متن از جریان NDJSON پاسخ اولاما.
+
+    اگر ``meta`` داده شود، آمار نهایی تکهٔ ``done`` (شمار توکن‌های تولیدشده و
+    مدت زمان ارزیابی) در آن ذخیره می‌شود تا بتوان سرعت تولید را نشان داد.
+    """
     async for line in lines:
         line = line.strip()
         if not line:
@@ -84,16 +90,55 @@ async def iter_ollama_deltas(lines: AsyncIterator[str]) -> AsyncIterator[str]:
         except json.JSONDecodeError:
             log.debug("خط NDJSON نامعتبر در جریان اولاما نادیده گرفته شد.")
             continue
+        # یک سطر JSON معتبر ولی غیر از dictionary (مثلاً آرایه) نباید کل جریان را بشکند
+        if not isinstance(data, dict):
+            log.debug("NDJSON غیرمنتظره در جریان اولاما نادیده گرفته شد.")
+            continue
         if data.get("error"):
             raise LLMError(str(data["error"]))
-        message = data.get("message") or {}
-        delta = message.get("content") or ""
-        if delta:
-            yield delta
+        message = data.get("message")
+        if isinstance(message, dict):
+            delta = message.get("content") or ""
+            if delta:
+                yield delta
+        if data.get("done") and meta is not None:
+            eval_count = data.get("eval_count")
+            eval_duration = data.get("eval_duration")
+            if isinstance(eval_count, int):
+                meta["eval_count"] = eval_count
+            if isinstance(eval_duration, int) and eval_duration > 0:
+                meta["eval_duration"] = eval_duration
 
 
-async def iter_openai_sse_deltas(lines: AsyncIterator[str]) -> AsyncIterator[str]:
-    """استخراج تکه‌های متن از جریان SSE سازگار با OpenAI (مانند Groq و OpenRouter)."""
+def _to_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """تبدیل پیام‌های سبک اولاما (کلید ``images``) به قالب vision استاندارد OpenAI."""
+    converted: list[dict[str, Any]] = []
+    for message in messages:
+        images = message.get("images")
+        content = message.get("content", "")
+        if isinstance(images, list) and images:
+            parts: list[dict[str, Any]] = [{"type": "text", "text": content}]
+            for image in images:
+                parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{image}"},
+                    }
+                )
+            converted.append({"role": message["role"], "content": parts})
+        else:
+            converted.append({"role": message["role"], "content": content})
+    return converted
+
+
+async def iter_openai_sse_deltas(
+    lines: AsyncIterator[str], meta: dict[str, Any] | None = None
+) -> AsyncIterator[str]:
+    """استخراج تکه‌های متن از جریان SSE سازگار با OpenAI (مانند Groq و OpenRouter).
+
+    اگر ``meta`` داده شود، ``usage.completion_tokens`` تکهٔ پایانی جریان در آن
+    ذخیره می‌شود (وقتی درخواست ``stream_options.include_usage`` داشته باشد).
+    """
     async for line in lines:
         line = line.strip()
         if not line.startswith("data:"):
@@ -109,10 +154,21 @@ async def iter_openai_sse_deltas(lines: AsyncIterator[str]) -> AsyncIterator[str
         except json.JSONDecodeError:
             log.debug("خط SSE نامعتبر در جریان API نادیده گرفته شد.")
             continue
-        choices = data.get("choices") or []
-        if not choices:
+        # ساختار غیرمنتظره (مثلاً JSON غیر از dictionary) جریان را متوقف نمی‌کند
+        if not isinstance(data, dict):
             continue
-        delta = (choices[0].get("delta") or {}).get("content") or ""
+        usage = data.get("usage")
+        if meta is not None and isinstance(usage, dict):
+            completion_tokens = usage.get("completion_tokens")
+            if isinstance(completion_tokens, int):
+                meta["eval_count"] = completion_tokens
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            continue
+        delta_obj = choices[0].get("delta")
+        if not isinstance(delta_obj, dict):
+            continue
+        delta = delta_obj.get("content") or ""
         if delta:
             yield delta
 
@@ -120,11 +176,12 @@ async def iter_openai_sse_deltas(lines: AsyncIterator[str]) -> AsyncIterator[str
 async def _stream_chat(
     url: str,
     payload: dict[str, Any],
-    parser: Callable[[AsyncIterator[str]], AsyncIterator[str]],
+    parser: Callable[[AsyncIterator[str], dict[str, Any] | None], AsyncIterator[str]],
     *,
     timeout: int,
     headers: dict[str, str] | None = None,
     missing_model: str = "",
+    meta: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
     """درخواست جریانی به endpoint و تحویل تکه‌های متن با پارسر مربوطه."""
     client_timeout = httpx.Timeout(connect=10.0, read=float(timeout), write=10.0, pool=10.0)
@@ -136,7 +193,7 @@ async def _stream_chat(
             if res.status_code != 200:
                 body = (await res.aread()).decode("utf-8", errors="replace")
                 raise LLMError(f"پاسخ ناموفق (کد {res.status_code}): {body}")
-            async for delta in parser(res.aiter_lines()):
+            async for delta in parser(res.aiter_lines(), meta):
                 yield delta
 
 
@@ -144,19 +201,23 @@ async def _stream_api(
     base_url: str,
     api_key: str,
     model: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     temperature: float,
     max_tokens: int,
     timeout: int,
+    meta: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
     """جریان پاسخ از API ابری سازگار با OpenAI."""
     payload = {
         "model": model,
-        "messages": messages,
+        # پیام‌هایدارِ تصویر به قالب vision استاندارد OpenAI تبدیل می‌شوند
+        "messages": _to_openai_messages(messages),
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": True,
+        # می‌خواهیم تکهٔ پایانی جریان شامل usage (شمار توکن‌ها) باشد
+        "stream_options": {"include_usage": True},
     }
     async for delta in _stream_chat(
         f"{base_url.rstrip('/')}/chat/completions",
@@ -164,6 +225,7 @@ async def _stream_api(
         iter_openai_sse_deltas,
         timeout=timeout,
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        meta=meta,
     ):
         yield delta
 
@@ -171,7 +233,7 @@ async def _stream_api(
 async def _stream_ollama(
     host: str,
     model: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     temperature: float,
     top_p: float,
@@ -179,6 +241,7 @@ async def _stream_ollama(
     num_ctx: int,
     timeout: int,
     keep_alive: str,
+    meta: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
     """جریان پاسخ از سرویس محلی اولاما."""
     payload = {
@@ -204,6 +267,7 @@ async def _stream_ollama(
             missing_model=(
                 f"مدل '{model}' در اولاما یافت نشد. لطفاً دستور `ollama pull {model}` را اجرا کنید."
             ),
+            meta=meta,
         ):
             yield delta
 
@@ -231,7 +295,7 @@ async def _stream_ollama(
 async def stream_generate(
     host: str,
     model: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     temperature: float = 0.4,
     top_p: float = 0.9,
@@ -242,12 +306,15 @@ async def stream_generate(
     api_key: str = "",
     api_base_url: str = "",
     api_model: str = "",
+    meta: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
     """
     پاسخ مدل را به صورت جریانی (تکه‌تکه) تولید می‌کند.
 
     مانند chat_generate ابتدا API ابری امتحان می‌شود، اما بازگشت به اولاما فقط تا وقتی
     مجاز است که هنوز هیچ تکه‌ای تحویل داده نشده باشد؛ وگرنه کاربر متن تکراری می‌دید.
+
+    اگر ``meta`` داده شود، آمار تولید (شمار توکن و مدت زمان) در آن پر می‌شود.
     """
     if api_key:
         target_api_model = api_model or "llama-3.3-70b-versatile"
@@ -263,6 +330,7 @@ async def stream_generate(
                 temperature=temperature,
                 max_tokens=max_tokens,
                 timeout=min(timeout, 60),
+                meta=meta,
             ):
                 started = True
                 yield delta
@@ -282,6 +350,7 @@ async def stream_generate(
         num_ctx=num_ctx,
         timeout=timeout,
         keep_alive=keep_alive,
+        meta=meta,
     ):
         yield delta
 
@@ -311,11 +380,31 @@ async def get_available_models(host: str, timeout: float = 10.0) -> list[str]:
         return []
 
 
+def _int_or_zero(value: Any) -> int:
+    """مقدار را به int تبدیل می‌کند؛ اولاما گاهی فیلدهای آماری را null برمی‌گرداند."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def ollama_stats(result_data: dict[str, Any]) -> dict[str, Any]:
+    """استخراج آمار زمان/توکن از پاسخ اولاما، با تحمل فیلدهای غایب یا null."""
+    eval_count = _int_or_zero(result_data.get("eval_count"))
+    eval_duration = _int_or_zero(result_data.get("eval_duration"))
+    stats: dict[str, Any] = {
+        "total_duration_ms": _int_or_zero(result_data.get("total_duration")) // 1_000_000,
+        "prompt_eval_count": _int_or_zero(result_data.get("prompt_eval_count")),
+        "eval_count": eval_count,
+        "tokens_per_sec": (
+            round(eval_count / (eval_duration / 1_000_000_000), 1) if eval_duration > 0 else 0.0
+        ),
+    }
+    return stats
+
+
 async def chat_generate_api(
     base_url: str,
     api_key: str,
     model: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     temperature: float = 0.4,
     max_tokens: int = 2048,
@@ -329,7 +418,7 @@ async def chat_generate_api(
     }
     payload = {
         "model": model,
-        "messages": messages,
+        "messages": _to_openai_messages(messages),
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
@@ -339,7 +428,11 @@ async def chat_generate_api(
         if res.status_code != 200:
             raise LLMError(f"خطا در فراخوانی API ابری (کد {res.status_code}): {res.text}")
         data = res.json()
-        raw_content = data["choices"][0]["message"]["content"]
+        # ساختار پاسخ باید دقیقاً طبق قرارداد OpenAI باشد؛ در غیر این صورت پیام روشن می‌دهیم
+        try:
+            raw_content = data["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LLMError(f"پاسخ API ابری ساختار نامعتبر دارد: {exc}") from exc
         thinking, final_answer = extract_thinking(raw_content)
         return final_answer, thinking, {"source": "api", "model": model}
 
@@ -347,7 +440,7 @@ async def chat_generate_api(
 async def chat_generate(
     host: str,
     model: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     temperature: float = 0.4,
     top_p: float = 0.9,
@@ -417,16 +510,14 @@ async def chat_generate(
                 raise LLMError(f"پاسخ ناموفق از اولاما (کد {res.status_code}): {res.text}")
 
             result_data = res.json()
-            message_obj = result_data.get("message", {})
-            raw_content = message_obj.get("content", "")
+            if not isinstance(result_data, dict):
+                raise LLMError("پاسخ اولاما dictionary معتبر نیست.")
+            message_obj = result_data.get("message") or {}
+            raw_content = message_obj.get("content") or ""
 
             thinking, final_answer = extract_thinking(raw_content)
 
-            stats = {
-                "total_duration_ms": result_data.get("total_duration", 0) // 1_000_000,
-                "prompt_eval_count": result_data.get("prompt_eval_count", 0),
-                "eval_count": result_data.get("eval_count", 0),
-            }
+            stats = ollama_stats(result_data)
 
             return final_answer, thinking, stats
 

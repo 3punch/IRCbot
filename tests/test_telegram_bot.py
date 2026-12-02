@@ -33,7 +33,10 @@ async def test_cmd_reset(sample_settings, memory_manager):
     assert memory_manager.get_stats(chat_id)["turns"] == 0
     mock_bot.send_message.assert_called_once()
     sent_text = mock_bot.send_message.call_args[1]["text"]
-    assert "حافظه گفتگو با موفقیت پاک شد" in sent_text
+    # پیام تبریک باید یکی از حالت‌های شادِ تعریف‌شده باشد
+    from src.telegram_bot import RESET_REPLIES
+
+    assert sent_text in RESET_REPLIES
 
 
 @pytest.mark.asyncio
@@ -541,7 +544,10 @@ async def test_cmd_undo_removes_last_turn(sample_settings, memory_manager):
     await bot.cmd_undo(update, MagicMock())
 
     assert memory_manager.get_stats(88)["messages_count"] == 0
-    assert "حذف شد" in mock_bot.send_message.call_args[1]["text"]
+    from src.telegram_bot import UNDO_REPLIES
+
+    sent_text = mock_bot.send_message.call_args[1]["text"]
+    assert sent_text in [reply.format(removed=2) for reply in UNDO_REPLIES]
 
 
 def test_decode_document_handles_boms_and_invalid_bytes():
@@ -601,3 +607,786 @@ async def test_model_callback_with_stale_index_is_rejected(sample_settings, memo
     assert memory_manager.get_model(1234, "default") == "default"
     mock_bot.edit_message_text.assert_not_called()
     query.answer.assert_awaited_once()
+
+
+# ---------------------------------------------------------------- تست‌های رگرسیون
+
+
+@pytest.mark.asyncio
+async def test_cmd_id_shows_chat_and_user_ids(sample_settings, memory_manager):
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"owner_user_ids": "222"}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=555, user_id=222, message_id=9, text="/id")
+    update.effective_user.username = "ali"
+
+    await bot.cmd_id(update, MagicMock())
+
+    text = mock_bot.send_message.call_args[1]["text"]
+    assert "`555`" in text
+    assert "`222`" in text
+    assert "@ali" in text
+    assert "مالک" in text
+
+
+@pytest.mark.asyncio
+async def test_group_reply_without_bot_username_keeps_other_mentions(
+    sample_settings, memory_manager
+):
+    from unittest.mock import patch
+
+    from telegram import constants
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = -100999
+    update = MagicMock()
+    update.effective_chat.id = chat_id
+    update.effective_chat.type = constants.ChatType.GROUP
+    update.message.message_id = 5
+    update.message.text = "@someone ببین این چیه؟"
+    reply_msg = MagicMock()
+    reply_msg.from_user.id = 9999
+    update.message.reply_to_message = reply_msg
+    update.message.entities = []
+
+    mock_bot = AsyncMock()
+    mock_bot.id = 9999
+    mock_bot.username = ""  # ربات بدون نام کاربری؛ حالت حاشیه‌ای
+    update.get_bot.return_value = mock_bot
+    context = MagicMock()
+    context.bot = mock_bot
+
+    captured: dict = {}
+
+    async def fake_stream(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        yield "پاسخ"
+
+    placeholder = MagicMock()
+    placeholder.message_id = 77
+    mock_bot.send_message.return_value = placeholder
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream(**k)):
+        await bot.handle_text_message(update, context)
+
+    user_msg = captured["messages"][-1]["content"]
+    # پیش از رفع باگ، الگوی «@\b» تمام منشن‌های متن را بدون @ می‌بلعید
+    assert user_msg == "@someone ببین این چیه؟"
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_without_partial_rolls_back_user_message(
+    sample_settings, memory_manager
+):
+    from unittest.mock import patch
+
+    from src.llm import OllamaConnectionError
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = 611
+    update, mock_bot = _private_update(chat_id=chat_id, user_id=42, message_id=3, text="سلام")
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def broken_stream(**kwargs):
+        raise OllamaConnectionError("سرور پایین است")
+        yield ""  # pragma: no cover
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: broken_stream()):
+        await bot.handle_text_message(update, context)
+
+    # پرسش بی‌پاسخ نباید در حافظه بماند؛ وگرنه نوبت بعد با زمینهٔ آلوده ارسال می‌شد
+    assert memory_manager.get_stats(chat_id)["messages_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_with_partial_saves_partial_as_assistant(
+    sample_settings, memory_manager
+):
+    from unittest.mock import patch
+
+    from src.llm import OllamaTimeoutError
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = 612
+    update, mock_bot = _private_update(chat_id=chat_id, user_id=42, message_id=3, text="سلام")
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def broken_stream(**kwargs):
+        yield "بخشی از پاسخ"
+        raise OllamaTimeoutError("زمان تمام شد")
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: broken_stream()):
+        await bot.handle_text_message(update, context)
+
+    stats = memory_manager.get_stats(chat_id)
+    # پاسخ ناقصی که کاربر دید باید به عنوان پیام دستیار ثبت شود
+    assert stats["messages_count"] == 2
+    history = memory_manager.get_history(chat_id)
+    assert history[-1].role == "assistant"
+    assert history[-1].content == "بخشی از پاسخ"
+
+
+@pytest.mark.asyncio
+async def test_send_retries_on_transient_network_error(
+    sample_settings, memory_manager, monkeypatch
+):
+    from telegram.error import TimedOut
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update = MagicMock()
+    update.effective_chat.id = 778
+    mock_bot = AsyncMock()
+    update.get_bot.return_value = mock_bot
+    # قبلاً فقط RetryAfter تلاش دوباره داشت و TimedOut پیام را می‌بلعید
+    mock_bot.send_message.side_effect = [TimedOut("timeout"), MagicMock()]
+
+    waits: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr("src.telegram_bot.asyncio.sleep", fake_sleep)
+
+    await bot._send_safe_message(update, "سلام")
+
+    assert mock_bot.send_message.call_count == 2
+    assert waits, "بین تلاش‌ها باید مکث کوتاه اعمال شود"
+
+
+# ---------------------------------------------------------------- تست‌های قابلیت‌های سرگرمی
+
+
+@pytest.mark.asyncio
+async def test_cmd_joke_returns_joke_from_bank(sample_settings, memory_manager):
+    from src.jokes import JOKES
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=808, user_id=99, message_id=1, text="/joke")
+
+    await bot.cmd_joke(update, MagicMock())
+
+    text = mock_bot.send_message.call_args[1]["text"]
+    assert any(j in text for j in JOKES), "پاسخ /joke باید یکی از جوک‌های بانک باشد"
+
+
+@pytest.mark.asyncio
+async def test_cmd_joke_does_not_repeat_back_to_back(sample_settings, memory_manager):
+    from src.jokes import JOKES
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    sent: list[str] = []
+    for i in range(5):
+        update, mock_bot = _private_update(chat_id=808, user_id=99, message_id=i, text="/joke")
+        await bot.cmd_joke(update, MagicMock())
+        text = mock_bot.send_message.call_args[1]["text"]
+        sent.append(next(j for j in JOKES if j in text))
+    # هیچ دو جوک پیاپی نباید یکسان باشند
+    assert all(a != b for a, b in zip(sent, sent[1:]))
+
+
+@pytest.mark.asyncio
+async def test_cmd_reset_uses_funny_reply_bank(sample_settings, memory_manager):
+    from src.telegram_bot import RESET_REPLIES
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=808, user_id=99, message_id=1, text="/new")
+
+    await bot.cmd_reset(update, MagicMock())
+
+    text = mock_bot.send_message.call_args[1]["text"]
+    assert text in RESET_REPLIES
+
+
+@pytest.mark.asyncio
+async def test_group_mention_without_text_gets_funny_nudge(sample_settings, memory_manager):
+    from src.telegram_bot import EMPTY_ADDRESS_REPLIES
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update = MagicMock()
+    update.effective_chat.id = -100555
+    update.effective_chat.type = "group"
+    update.message.message_id = 42
+    update.message.text = "@testbot"
+    update.message.reply_to_message = None
+    update.message.entities = []
+
+    mock_bot = AsyncMock()
+    mock_bot.id = 9999
+    mock_bot.username = "testbot"
+    update.get_bot.return_value = mock_bot
+    context = MagicMock()
+    context.bot = mock_bot
+
+    await bot.handle_text_message(update, context)
+
+    sent_text = mock_bot.send_message.call_args[1]["text"]
+    assert sent_text in EMPTY_ADDRESS_REPLIES
+    # نباید چیزی به مدل ارسال شود
+    mock_bot.edit_message_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stream_placeholder_is_one_of_funny_variants(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    from src.telegram_bot import THINKING_PLACEHOLDERS
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=808, user_id=99, message_id=1, text="سلام")
+    context = MagicMock()
+    context.bot = mock_bot
+
+    placeholder = MagicMock()
+    placeholder.message_id = 5
+    mock_bot.send_message.return_value = placeholder
+
+    async def fake_stream(**kwargs):
+        yield "پاسخ"
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream(**k)):
+        await bot.handle_text_message(update, context)
+
+    first_sent_text = mock_bot.send_message.call_args_list[0][1]["text"]
+    assert first_sent_text in THINKING_PLACEHOLDERS
+
+
+@pytest.mark.asyncio
+async def test_messy_model_markdown_is_tidied_before_display_and_memory(
+    sample_settings, memory_manager
+):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = 707
+    update, mock_bot = _private_update(chat_id=chat_id, user_id=1, message_id=1, text="چطوری؟")
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def messy_stream(**kwargs):
+        yield "من همیشه خوب هستم، ممنون!\n\n\n  \n\nآیا سوالی دارید؟\n\n\n##"
+
+    placeholder = MagicMock()
+    placeholder.message_id = 3
+    mock_bot.send_message.return_value = placeholder
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: messy_stream()):
+        await bot.handle_text_message(update, context)
+
+    expected = "من همیشه خوب هستم، ممنون!\n\nآیا سوالی دارید؟"
+    edit_text = mock_bot.edit_message_text.call_args[1]["text"]
+    assert edit_text == expected
+    history = memory_manager.get_history(chat_id)
+    assert history[-1].content == expected
+
+
+# ============================================================ حافظهٔ ماندگار (/remember)
+@pytest.mark.asyncio
+async def test_cmd_remember_stores_fact(sample_settings, memory_manager):
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=303, user_id=1, message_id=1, text="/remember")
+    context = MagicMock()
+    context.args = ["من", "برنامه‌نویس", "پایتون", "هستم"]
+
+    await bot.cmd_remember(update, context)
+
+    assert memory_manager.get_facts(303) == ["من برنامه‌نویس پایتون هستم"]
+    sent = mock_bot.send_message.call_args[1]["text"]
+    assert "ذخیره شد" in sent
+
+
+@pytest.mark.asyncio
+async def test_cmd_remember_duplicate_and_empty(sample_settings, memory_manager):
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    memory_manager.add_fact(304, "تکراری")
+
+    update, mock_bot = _private_update(
+        chat_id=304, user_id=1, message_id=1, text="/remember تکراری"
+    )
+    context = MagicMock()
+    context.args = ["تکراری"]
+    await bot.cmd_remember(update, context)
+    assert "قبلاً ذخیره شده" in mock_bot.send_message.call_args[1]["text"]
+
+    update2, mock_bot2 = _private_update(chat_id=304, user_id=1, message_id=2, text="/remember")
+    context2 = MagicMock()
+    context2.args = []
+    await bot.cmd_remember(update2, mock_bot2 and context2)
+    assert "استفاده" in mock_bot2.send_message.call_args[1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_cmd_memories_and_forget_flow(sample_settings, memory_manager):
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    memory_manager.add_fact(305, "اول")
+    memory_manager.add_fact(305, "دوم")
+
+    update, mock_bot = _private_update(chat_id=305, user_id=1, message_id=1, text="/memories")
+    await bot.cmd_memories(update, MagicMock())
+    listed = mock_bot.send_message.call_args[1]["text"]
+    assert "1. اول" in listed and "2. دوم" in listed
+
+    update, mock_bot = _private_update(chat_id=305, user_id=1, message_id=2, text="/forget 1")
+    context = MagicMock()
+    context.args = ["1"]
+    await bot.cmd_forget(update, context)
+    assert memory_manager.get_facts(305) == ["دوم"]
+    assert "حذف شد" in mock_bot.send_message.call_args[1]["text"]
+
+    update, mock_bot = _private_update(chat_id=305, user_id=1, message_id=3, text="/forget 9")
+    context = MagicMock()
+    context.args = ["9"]
+    await bot.cmd_forget(update, context)
+    assert "پیدا نشد" in mock_bot.send_message.call_args[1]["text"]
+
+
+# ============================================================ عکس و بینایی
+def _photo_update(chat_id: int, user_id: int, message_id: int, caption: str | None):
+    """آپدیت حاوی یک عکس (بزرگ‌ترین نسخه) با کپشن دلخواه."""
+    from telegram import constants
+
+    update = MagicMock()
+    update.effective_chat.id = chat_id
+    update.effective_chat.type = constants.ChatType.PRIVATE
+    update.effective_user.id = user_id
+    update.message.message_id = message_id
+    update.message.caption = caption
+    photo = MagicMock()
+    photo.file_id = "photo-file-1"
+    photo.file_size = 1024
+    update.message.photo = [photo]
+
+    mock_bot = AsyncMock()
+    mock_bot.username = "testbot"
+    mock_bot.id = 9999
+    placeholder = MagicMock()
+    placeholder.message_id = message_id + 100
+    mock_bot.send_message.return_value = placeholder
+    update.get_bot.return_value = mock_bot
+    return update, mock_bot
+
+
+@pytest.mark.asyncio
+async def test_handle_photo_downloads_and_sends_to_vision_model(sample_settings, memory_manager):
+    import base64
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"vision_model": "llava"}),
+        memory=memory_manager,
+    )
+    chat_id = 404
+    update, mock_bot = _photo_update(chat_id, 7, 1, "این چیه؟")
+
+    fake_file = MagicMock()
+    fake_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"fake-jpeg"))
+    mock_bot.get_file = AsyncMock(return_value=fake_file)
+    context = MagicMock()
+    context.bot = mock_bot
+
+    captured: dict = {}
+
+    async def fake_stream(**kwargs):
+        captured.update(kwargs)
+        yield "این یک عکس تستی است."
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream(**k)):
+        await bot.handle_photo(update, context)
+
+    # تصویر base64 باید به آخرین پیام کاربر الصاق شده باشد
+    last_user = captured["messages"][-1]
+    assert last_user["role"] == "user"
+    assert base64.b64decode(last_user["images"][0]) == b"fake-jpeg"
+    # مدل بیناییِ تنظیم‌شده بر مدل پیش‌فرض اولویت دارد
+    assert captured["model"] == "llava"
+    edit_text = mock_bot.edit_message_text.call_args[1]["text"]
+    assert "عکس تستی" in edit_text
+
+
+@pytest.mark.asyncio
+async def test_handle_photo_caption_defaults_to_description_prompt(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _photo_update(405, 7, 1, None)
+
+    fake_file = MagicMock()
+    fake_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"x"))
+    mock_bot.get_file = AsyncMock(return_value=fake_file)
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def fake_stream(**kwargs):
+        yield "توصیف عکس"
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream(**k)):
+        await bot.handle_photo(update, context)
+
+    roles = [m.role for m in memory_manager.get_or_create_session(405).messages]
+    assert roles == ["user", "assistant"]
+    assert memory_manager.get_or_create_session(405).messages[0].content
+
+
+# ============================================================ ری‌اکشن زنده
+@pytest.mark.asyncio
+async def test_react_applies_eyes_and_check_on_success(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=505, user_id=1, message_id=5, text="سلام")
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def fake_stream(**kwargs):
+        yield "سلام!"
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream(**k)):
+        await bot.handle_text_message(update, context)
+
+    reactions = [
+        call.kwargs["reaction"][0] for call in mock_bot.set_message_reaction.await_args_list
+    ]
+    assert reactions == ["👀", "✅"]
+
+
+@pytest.mark.asyncio
+async def test_react_never_breaks_the_flow(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=506, user_id=1, message_id=6, text="سلام")
+    mock_bot.set_message_reaction = AsyncMock(side_effect=RuntimeError("no reactions here"))
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def fake_stream(**kwargs):
+        yield "سلام!"
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream(**k)):
+        await bot.handle_text_message(update, context)
+
+    # خطای ری‌اکشن نباید مانع ارسال پاسخ شود
+    assert "سلام!" in mock_bot.edit_message_text.call_args[1]["text"]
+
+
+# ============================================================ آمار سرعت توکن
+def test_tokens_per_sec_from_ollama_meta():
+    from src.telegram_bot import TelegramLLMBot
+
+    meta = {"eval_count": 100, "eval_duration": 2_000_000_000}
+    assert TelegramLLMBot._tokens_per_sec(meta, elapsed=99) == pytest.approx(50.0)
+
+
+def test_tokens_per_sec_falls_back_to_wall_clock():
+    from src.telegram_bot import TelegramLLMBot
+
+    assert TelegramLLMBot._tokens_per_sec({"eval_count": 40}, elapsed=4.0) == pytest.approx(10.0)
+    assert TelegramLLMBot._tokens_per_sec({}, elapsed=1.0) == 0.0
+    assert TelegramLLMBot._tokens_per_sec({"eval_count": 0}, elapsed=1.0) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_speed_footer_shown_when_stats_enabled(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=507, user_id=1, message_id=7, text="سلام")
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def fake_stream(**kwargs):
+        kwargs["meta"]["eval_count"] = 60
+        kwargs["meta"]["eval_duration"] = 1_000_000_000
+        yield "پاسخ کامل"
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream(**k)):
+        await bot.handle_text_message(update, context)
+
+    final_text = mock_bot.edit_message_text.call_args[1]["text"]
+    assert "توکن بر ثانیه" in final_text
+    assert "60.0" in final_text
+    # امضای سرعت نباید در حافظه ذخیره شود
+    history = memory_manager.get_history(507)
+    assert "توکن بر ثانیه" not in history[-1].content
+
+
+@pytest.mark.asyncio
+async def test_speed_footer_hidden_when_disabled(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"show_speed_stats": False}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=508, user_id=1, message_id=8, text="سلام")
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def fake_stream(**kwargs):
+        kwargs["meta"]["eval_count"] = 60
+        yield "پاسخ"
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream(**k)):
+        await bot.handle_text_message(update, context)
+
+    assert "توکن بر ثانیه" not in mock_bot.edit_message_text.call_args[1]["text"]
+
+
+# ============================================================ مزاج (/mood)
+@pytest.mark.asyncio
+async def test_cmd_mood_lists_and_sets(sample_settings, memory_manager):
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+
+    # بدون آرگومان: فهرست مزاج‌ها
+    update, mock_bot = _private_update(chat_id=701, user_id=1, message_id=1, text="/mood")
+    context = MagicMock()
+    context.args = []
+    await bot.cmd_mood(update, context)
+    listed = mock_bot.send_message.call_args[1]["text"]
+    assert "حالت‌های مزاج" in listed and "poetic" in listed
+
+    # تنظیم مزاج با شناسه
+    update, mock_bot = _private_update(chat_id=701, user_id=1, message_id=2, text="/mood poetic")
+    context = MagicMock()
+    context.args = ["poetic"]
+    await bot.cmd_mood(update, context)
+    assert memory_manager.get_mood(701) == "poetic"
+    assert "شاعرانه" in mock_bot.send_message.call_args[1]["text"]
+
+    # خاموش‌کردن
+    update, mock_bot = _private_update(chat_id=701, user_id=1, message_id=3, text="/mood none")
+    context = MagicMock()
+    context.args = ["none"]
+    await bot.cmd_mood(update, context)
+    assert memory_manager.get_mood(701) == "none"
+    assert "خاموش" in mock_bot.send_message.call_args[1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_cmd_mood_random_and_invalid(sample_settings, memory_manager):
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+
+    update, mock_bot = _private_update(chat_id=702, user_id=1, message_id=1, text="/mood random")
+    context = MagicMock()
+    context.args = ["random"]
+    await bot.cmd_mood(update, context)
+    assert memory_manager.get_mood(702) != "none"
+
+    update, mock_bot = _private_update(chat_id=702, user_id=1, message_id=2, text="/mood bogus")
+    context = MagicMock()
+    context.args = ["bogus"]
+    await bot.cmd_mood(update, context)
+    assert "وجود ندارد" in mock_bot.send_message.call_args[1]["text"]
+
+
+# ============================================================ صدا (/tts و پیام صوتی)
+@pytest.mark.asyncio
+async def test_cmd_tts_without_api_key_shows_hint(sample_settings, memory_manager):
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=703, user_id=1, message_id=1, text="/tts سلام")
+    context = MagicMock()
+    context.args = ["سلام"]
+
+    await bot.cmd_tts(update, context)
+
+    sent = mock_bot.send_message.call_args[1]["text"]
+    assert "API_KEY" in sent
+    mock_bot.send_audio.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cmd_tts_success_sends_audio(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"api_key": "sk-test"}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=704, user_id=1, message_id=1, text="/tts سلام")
+    context = MagicMock()
+    context.args = ["سلام"]
+    context.bot = mock_bot
+
+    with patch("src.telegram_bot.synthesize_speech", AsyncMock(return_value=b"MP3")):
+        await bot.cmd_tts(update, context)
+
+    mock_bot.send_audio.assert_called_once()
+    assert mock_bot.send_audio.call_args[1]["chat_id"] == 704
+
+
+@pytest.mark.asyncio
+async def test_handle_voice_without_api_key_shows_hint(sample_settings, memory_manager):
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=705, user_id=1, message_id=1, text="")
+    update.message.voice.file_id = "voice-1"
+    update.message.caption = None
+    telegram_file = MagicMock()
+    telegram_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"ogg"))
+    mock_bot.get_file = AsyncMock(return_value=telegram_file)
+    context = MagicMock()
+    context.bot = mock_bot
+
+    await bot.handle_voice(update, context)
+
+    sent = mock_bot.send_message.call_args[1]["text"]
+    assert "API_KEY" in sent
+    # بدون API کلید نباید چیزی به مدل فرستاده شود
+    assert memory_manager.get_history(705) == []
+
+
+# ============================================================ پایگاه دانش (/recall, /knowledge)
+@pytest.mark.asyncio
+async def test_cmd_recall_empty_kb_shows_hint(sample_settings, memory_manager):
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=706, user_id=1, message_id=1, text="/recall چیزی")
+    context = MagicMock()
+    context.args = ["چیزی"]
+
+    await bot.cmd_recall(update, context)
+
+    assert "خالی است" in mock_bot.send_message.call_args[1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_cmd_recall_with_kb_injects_context_without_polluting_memory(
+    sample_settings, memory_manager
+):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = 707
+    bot.knowledge.get(chat_id).add_text(
+        "داکر پلتفرم کانتینرهاست و compose سرویس‌ها را مدیریت می‌کند.", "داکر-راهنما"
+    )
+
+    update, mock_bot = _private_update(
+        chat_id=chat_id, user_id=1, message_id=1, text="/recall داکر چیست؟"
+    )
+    context = MagicMock()
+    context.args = ["داکر", "چیست؟"]
+    context.bot = mock_bot
+
+    captured: dict = {}
+
+    async def fake_stream(**kwargs):
+        captured.update(kwargs)
+        yield "داکر یک پلتفرم کانتینری است."
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream(**k)):
+        await bot.cmd_recall(update, context)
+
+    # زمینهٔ بازیابی‌شده باید پیام سیستمی میانی باشد
+    messages = captured["messages"]
+    assert messages[1]["role"] == "system"
+    assert "کانتینر" in messages[1]["content"]
+    # پیام کاربر در حافظه باید پرسشِ خام باشد (بدون آلودگی به زمینه)
+    history = memory_manager.get_history(chat_id)
+    assert history[0].content == "داکر چیست؟"
+
+
+@pytest.mark.asyncio
+async def test_handle_document_indexes_into_knowledge(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = 708
+    update, mock_bot = _private_update(chat_id=chat_id, user_id=1, message_id=1, text="")
+    update.message.document.file_name = "notes.md"
+    update.message.document.file_size = 12
+    update.message.document.file_id = "file-9"
+    update.message.caption = None
+    update.message.entities = []
+    update.message.caption_entities = []
+    telegram_file = MagicMock()
+    telegram_file.download_as_bytearray = AsyncMock(
+        return_value=bytearray("پایتون زبان محبوب داده است.".encode())
+    )
+    mock_bot.get_file = AsyncMock(return_value=telegram_file)
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def fake_stream(**kwargs):
+        yield "خواندم."
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream(**k)):
+        await bot.handle_document(update, context)
+
+    kb = bot.knowledge.get(chat_id)
+    assert len(kb) >= 1
+    hits = kb.search("زبان محبوب داده", k=1)
+    assert hits and hits[0][0].source == "notes.md"
+
+
+@pytest.mark.asyncio
+async def test_cmd_knowledge_shows_sources_and_clears(sample_settings, memory_manager):
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = 709
+    bot.knowledge.get(chat_id).add_text("متن آزمایشی دانش.", "سند-آزمایش")
+
+    update, mock_bot = _private_update(chat_id=chat_id, user_id=1, message_id=1, text="/knowledge")
+    context = MagicMock()
+    context.args = []
+    await bot.cmd_knowledge(update, context)
+    assert "پایگاه دانش" in mock_bot.send_message.call_args[1]["text"]
+    assert "سند-آزمایش" in mock_bot.send_message.call_args[1]["text"]
+
+    update, mock_bot = _private_update(
+        chat_id=chat_id, user_id=1, message_id=2, text="/knowledge clear"
+    )
+    context = MagicMock()
+    context.args = ["clear"]
+    await bot.cmd_knowledge(update, context)
+    assert len(bot.knowledge.get(chat_id)) == 0
+
+
+# ============================================================ خلاصه‌سازی خودکار
+@pytest.mark.asyncio
+async def test_auto_summarize_triggers_after_successful_stream(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"auto_summarize": True}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=710, user_id=1, message_id=1, text="سلام")
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def fake_stream(**kwargs):
+        yield "سلام!"
+
+    with (
+        patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream(**k)),
+        patch("src.telegram_bot.summarize_conversation", AsyncMock(return_value=None)) as mock_sum,
+    ):
+        await bot.handle_text_message(update, context)
+
+    # پس از پاسخ موفق، خلاصه‌سازی باید یک‌بار بررسی شود
+    mock_sum.assert_awaited_once()
+    assert mock_sum.await_args[0][1] == 710
+
+
+@pytest.mark.asyncio
+async def test_auto_summarize_can_be_disabled(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"auto_summarize": False}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=711, user_id=1, message_id=1, text="سلام")
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def fake_stream(**kwargs):
+        yield "سلام!"
+
+    with (
+        patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream(**k)),
+        patch("src.telegram_bot.summarize_conversation", AsyncMock()) as mock_sum,
+    ):
+        await bot.handle_text_message(update, context)
+
+    mock_sum.assert_not_awaited()

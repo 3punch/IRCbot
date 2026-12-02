@@ -4,8 +4,65 @@
 
 from __future__ import annotations
 
+import re
+
 # سقف ایمن کاراکترهای تلگرام (سقف تلگرام ۴۰۹۶ است، ما ۳۹۰۰ می‌گذاریم تا جا برای کاراکترهای اضافی باشد)
 MAX_CHUNK_SIZE = 3900
+
+# سقف طول برچسب زبان بلوک کد (```python). یک برچسب بی‌حد ممکن است خودِ خط fence را
+# از سقف پیام بلندتر کند و بخش نهایی را بشکند؛ بنابراین کوتاه می‌شود.
+MAX_CODE_FENCE_LANG = 24
+
+# عنوانِ بدون متن (مثل «##» ته‌ماندهٔ تولید ناقص) و خطوط فقط‌سفید
+_HEADING_ONLY_RE = re.compile(r"^ {0,3}#{1,6}\s*$")
+_BLANK_LINE_RE = re.compile(r"^\s*$")
+
+
+def tidy_markdown(text: str) -> str:
+    """تمیزکاری محافظه‌کارانهٔ Markdown خروجی مدل؛ محتوای بلوک‌های کد دست‌نخورده.
+
+    - عنوان‌های بدون متن (مثل ``##`` ته پاسخ یا وسط متن) حذف می‌شوند
+    - خطوط فقط‌سفیدِ پشت‌سرهم به یک خط سفید جمع می‌شوند
+    - فاصلهٔ انتهای خطوطِ بیرون از بلوک کد گرفته می‌شود
+    - خطوط سفیدِ پایان متن حذف می‌شوند
+    """
+    if not text:
+        return text
+
+    out: list[str] = []
+    in_code_block = False
+    blank_run = 0
+    for line in text.split("\n"):
+        stripped = line.strip()
+
+        if stripped.startswith("```"):
+            # خط حصار (fence) است؛ وضعیت بلوک کد عوض می‌شود و خودِ خط حفظ می‌شود
+            in_code_block = not in_code_block
+            out.append(line.rstrip())
+            blank_run = 0
+            continue
+
+        if in_code_block:
+            # داخل بلوک کد هیچ تغییری داده نمی‌شود (حتی خطوط سفید یا ##)
+            out.append(line)
+            continue
+
+        if _HEADING_ONLY_RE.match(line):
+            continue
+
+        if _BLANK_LINE_RE.match(line):
+            blank_run += 1
+            if blank_run == 1:
+                out.append("")
+            continue
+
+        blank_run = 0
+        out.append(line.rstrip())
+
+    while out and not out[-1].strip():
+        out.pop()
+
+    return "\n".join(out)
 
 
 def split_message(text: str, max_size: int = MAX_CHUNK_SIZE) -> list[str]:
@@ -45,7 +102,8 @@ def split_message(text: str, max_size: int = MAX_CHUNK_SIZE) -> list[str]:
             current_code_lang = ""
         else:
             in_code_block = True
-            current_code_lang = line[3:].strip()
+            # برچسب زبان غیرمعمولِ بلند نباید خودِ خط fence را از سقف پیام بلندتر کند
+            current_code_lang = line[3:].strip()[:MAX_CODE_FENCE_LANG]
 
     def append_line(line: str) -> None:
         nonlocal current_length
@@ -86,8 +144,12 @@ def split_message(text: str, max_size: int = MAX_CHUNK_SIZE) -> list[str]:
             if separator + len(rest) + reserve <= available:
                 reopen_block()
                 if is_fence:
+                    # خط fence به شکل استاندارد نوشته می‌شود تا برچسب زبان کوتاه‌شده
+                    # با بلوک‌های بازشدنی در بخش‌های بعدی دقیقاً یکسان بماند
                     toggle_fence(stripped)
-                append_line(rest)
+                    append_line(code_fence())
+                else:
+                    append_line(rest)
                 break
 
             # جای کافی نیست؛ بخش فعلی را می‌بندیم و دوباره تلاش می‌کنیم
@@ -99,7 +161,7 @@ def split_message(text: str, max_size: int = MAX_CHUNK_SIZE) -> list[str]:
                 # تنها با سقف‌های بسیار کوچک رخ می‌دهد؛ خط fence قابل شکستن نیست
                 reopen_block()
                 toggle_fence(stripped)
-                append_line(rest)
+                append_line(code_fence())
                 break
 
             # حتی یک بخش خالی هم جا نمی‌کند: خط باید اجباری شکسته شود

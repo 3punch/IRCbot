@@ -1,3 +1,5 @@
+import pytest
+
 from src.config import Settings
 
 
@@ -45,3 +47,19 @@ def test_settings_custom_values(monkeypatch):
     assert settings.temperature == 0.3
     assert settings.max_tokens == 4096
     assert settings.max_history_turns == 10
+
+
+def test_new_settings_defaults():
+    settings = Settings(_env_file=None)
+    assert settings.max_saved_sessions == 5000
+    assert settings.irc_allowed_nicks == ""
+    assert settings.run_duration_minutes == 0.0
+
+
+def test_settings_reject_negative_limits():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Settings(run_duration_minutes=-5, _env_file=None)
+    with pytest.raises(ValidationError):
+        Settings(max_saved_sessions=-1, _env_file=None)

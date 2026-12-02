@@ -23,10 +23,14 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.security.api_key import APIKeyHeader
 
+from src.audio import AudioError, synthesize_speech, transcribe_audio
 from src.config import Settings
 from src.llm import stream_generate
 from src.memory import MAX_FACTS_PER_SESSION, MemoryManager
+from src.moods import get_mood, list_moods, random_mood
 from src.personas import PERSONAS, get_persona, list_personas
+from src.rag import KnowledgeStore
+from src.summarizer import llm_summarize_with, summarize_conversation
 
 log = logging.getLogger(__name__)
 
@@ -107,6 +111,8 @@ def create_app(settings: Settings, memory: MemoryManager):
     app = FastAPI(title="IRCbot Dashboard", docs_url=None, redoc_url=None)
     app.state.started_at = time.time()
     app.state.ollama_cache: tuple[float, bool] = (0.0, False)
+    # پایگاه دانش RAG چت وب (ایندکس متن + جست‌وجوی TF-IDF محلی)
+    knowledge = KnowledgeStore(chunk_size=settings.rag_chunk_size)
 
     token_scheme = APIKeyHeader(name="X-Web-Token", auto_error=False)
 
@@ -206,6 +212,116 @@ def create_app(settings: Settings, memory: MemoryManager):
             raise HTTPException(status_code=404, detail="در حافظه پیدا نشد.")
         return {"removed": removed, "facts": memory.get_facts(WEB_CHAT_ID)}
 
+    # ---------------------------------------------------------------- حالت مزاج
+    @app.get("/api/moods", dependencies=[Depends(check_token)])
+    def moods() -> dict:
+        current = get_mood(memory.get_mood(WEB_CHAT_ID))
+        return {
+            "current": {"id": current.id, "name": current.name, "icon": current.icon},
+            "available": [
+                {"id": m.id, "name": m.name, "icon": m.icon, "description": m.description}
+                for m in list_moods()
+            ],
+        }
+
+    @app.post("/api/mood", dependencies=[Depends(check_token)])
+    async def set_mood(request: Request) -> dict:
+        payload = await request.json()
+        mood_id = str(payload.get("mood_id") or "")
+        if mood_id == "random":
+            current = get_mood(memory.get_mood(WEB_CHAT_ID))
+            resolved = random_mood(exclude=None if current.id == "none" else current.id)
+            mood_id = resolved.id
+        elif mood_id not in {m.id for m in list_moods()} | {"none"}:
+            raise HTTPException(status_code=400, detail="مزاج ناشناخته است.")
+        memory.set_mood(WEB_CHAT_ID, mood_id)
+        mood = get_mood(mood_id)
+        return {"id": mood.id, "name": mood.name, "icon": mood.icon}
+
+    # ---------------------------------------------------------------- پایگاه دانش (RAG)
+    @app.get("/api/knowledge", dependencies=[Depends(check_token)])
+    def knowledge_list() -> dict:
+        kb = knowledge.get(WEB_CHAT_ID)
+        return {"chunks": len(kb), "sources": kb.sources}
+
+    @app.post("/api/knowledge", dependencies=[Depends(check_token)])
+    async def knowledge_add(request: Request) -> dict:
+        payload = await request.json()
+        text = str(payload.get("text") or "").strip()
+        source = str(payload.get("source") or "").strip() or "web-input"
+        if not text:
+            raise HTTPException(status_code=400, detail="متن خالی است.")
+        kb = knowledge.get(WEB_CHAT_ID)
+        added = kb.add_text(text, source)
+        return {"added": added, "chunks": len(kb), "sources": kb.sources}
+
+    @app.delete("/api/knowledge", dependencies=[Depends(check_token)])
+    async def knowledge_clear(request: Request) -> dict:
+        payload = {}
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        source = payload.get("source")
+        kb = knowledge.get(WEB_CHAT_ID)
+        removed = kb.clear(source if isinstance(source, str) and source else None)
+        return {"removed": removed, "chunks": len(kb)}
+
+    @app.post("/api/knowledge/search", dependencies=[Depends(check_token)])
+    async def knowledge_search(request: Request) -> dict:
+        payload = await request.json()
+        query = str(payload.get("query") or "").strip()
+        k = int(payload.get("k") or settings.rag_top_k)
+        if not query:
+            raise HTTPException(status_code=400, detail="پرسش خالی است.")
+        kb = knowledge.get(WEB_CHAT_ID)
+        hits = kb.search(query, k=k)
+        return {
+            "results": [{"source": c.source, "score": round(s, 4), "text": c.text} for c, s in hits]
+        }
+
+    # ---------------------------------------------------------------- صدا (TTS/STT)
+    @app.post("/api/tts", dependencies=[Depends(check_token)])
+    async def tts(request: Request) -> Response:
+        payload = await request.json()
+        text = str(payload.get("text") or "").strip()
+        try:
+            audio_bytes = await synthesize_speech(
+                api_key=settings.api_key,
+                api_base_url=settings.api_base_url,
+                text=text,
+                voice=settings.tts_voice,
+                model=settings.tts_model,
+            )
+        except AudioError as exc:
+            raise HTTPException(status_code=424, detail=str(exc)) from exc
+        except Exception as exc:
+            log.warning("TTS وب ناموفق: %s", exc)
+            raise HTTPException(status_code=502, detail="ساخت گفتار ناموفق بود.") from exc
+        return Response(content=audio_bytes, media_type="audio/mpeg")
+
+    @app.post("/api/stt", dependencies=[Depends(check_token)])
+    async def stt(request: Request) -> dict:
+        # بدنهٔ خام = خود فایل صوتی؛ نام فایل با کوئری filename می‌آید
+        audio_bytes = await request.body()
+        if not audio_bytes:
+            raise HTTPException(status_code=400, detail="بدنهٔ صوتی خالی است.")
+        filename = request.query_params.get("filename") or "voice.webm"
+        try:
+            text = await transcribe_audio(
+                api_key=settings.api_key,
+                api_base_url=settings.api_base_url,
+                audio_bytes=audio_bytes,
+                filename=filename,
+                model=settings.stt_model,
+            )
+        except AudioError as exc:
+            raise HTTPException(status_code=424, detail=str(exc)) from exc
+        except Exception as exc:
+            log.warning("STT وب ناموفق: %s", exc)
+            raise HTTPException(status_code=502, detail="تبدیل گفتار ناموفق بود.") from exc
+        return {"text": text}
+
     # ---------------------------------------------------------------- خروجیMarkdown
     @app.get("/api/export", dependencies=[Depends(check_token)])
     def export() -> Response:
@@ -246,7 +362,43 @@ def create_app(settings: Settings, memory: MemoryManager):
 
         memory.add_user_message(WEB_CHAT_ID, message)
         messages = memory.get_messages_for_llm(WEB_CHAT_ID)
+        # RAG: جست‌وجوی خودکار در پایگاه دانش و الصاق زمینه به پرامپت
+        # (بدون آلوده‌کردن تاریخچهٔ ماندگار پیام‌ها)
+        rag_context = ""
+        if settings.rag_enabled:
+            kb = knowledge.get(WEB_CHAT_ID)
+            if len(kb) > 0:
+                rag_context = kb.format_context(message, k=settings.rag_top_k)
+                if rag_context:
+                    messages.insert(1, {"role": "system", "content": rag_context})
         model = memory.get_model(WEB_CHAT_ID, settings.model_name)
+
+        async def _maybe_summarize() -> None:
+            """خلاصه‌سازی خودکار تاریخچهٔ بلند؛ خطاها بی‌صدا نادیده گرفته می‌شوند."""
+            if not settings.auto_summarize:
+                return
+            try:
+
+                async def _llm(transcript: str) -> str:
+                    return await llm_summarize_with(
+                        transcript,
+                        host=settings.ollama_host,
+                        model=memory.get_model(WEB_CHAT_ID, settings.model_name),
+                        api_key=settings.api_key,
+                        api_base_url=settings.api_base_url,
+                        api_model=settings.api_model,
+                        timeout=min(settings.llm_timeout, 20),
+                    )
+
+                await summarize_conversation(
+                    memory,
+                    WEB_CHAT_ID,
+                    threshold=settings.summarize_threshold,
+                    keep_recent=settings.summarize_keep_recent,
+                    llm_summarize=_llm,
+                )
+            except Exception as exc:
+                log.debug("خلاصه‌سازی خودکار وب ممکن نبود: %s", exc)
 
         async def event_stream():
             received: list[str] = []
@@ -275,6 +427,7 @@ def create_app(settings: Settings, memory: MemoryManager):
                 elapsed = time.monotonic() - started
                 tokens_per_sec = _tokens_per_sec(meta, elapsed)
                 yield _sse({"type": "done", "demo": False, "tokens_per_sec": tokens_per_sec})
+                await _maybe_summarize()
             except Exception as exc:
                 if received:
                     # پاسخ نیمه‌کاره را نگه دار و خطا را جدا اعلام کن
@@ -291,6 +444,7 @@ def create_app(settings: Settings, memory: MemoryManager):
                         await asyncio.sleep(DEMO_CHUNK_DELAY)
                 memory.add_assistant_message(WEB_CHAT_ID, answer)
                 yield _sse({"type": "done", "demo": True, "tokens_per_sec": 0})
+                await _maybe_summarize()
 
         return StreamingResponse(
             event_stream(),

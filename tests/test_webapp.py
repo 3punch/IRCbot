@@ -181,3 +181,121 @@ def test_demo_response_keyword_selection():
     assert "IRCbot" in _demo_response("سلام!")
     assert "```python" in _demo_response("یه کد پایتون بنویس")
     assert "حالت نمایشی" in _demo_response("هوا چطوره؟")
+
+
+# ============================================================ مزاج در وب
+def test_moods_endpoints(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+
+    data = client.get("/api/moods").json()
+    assert data["current"]["id"] == "none"
+    assert len(data["available"]) >= 5
+
+    ok = client.post("/api/mood", json={"mood_id": "poetic"})
+    assert ok.status_code == 200
+    assert memory_manager.get_mood(WEB_CHAT_ID) == "poetic"
+
+    rnd = client.post("/api/mood", json={"mood_id": "random"})
+    assert rnd.status_code == 200
+    assert rnd.json()["id"] != "none"
+
+    bad = client.post("/api/mood", json={"mood_id": "namresh"})
+    assert bad.status_code == 400
+
+
+# ============================================================ پایگاه دانش در وب
+def test_knowledge_endpoints(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+
+    assert client.get("/api/knowledge").json()["chunks"] == 0
+
+    added = client.post(
+        "/api/knowledge", json={"text": "داکر کانتینرها را مدیریت می‌کند.", "source": "داکر"}
+    )
+    assert added.status_code == 200
+    assert added.json()["added"] >= 1
+
+    search = client.post("/api/knowledge/search", json={"query": "کانتینر داکر"})
+    results = search.json()["results"]
+    assert results and results[0]["source"] == "داکر"
+
+    # httpx مستقیماً بدنه به DELETE نمی‌دهد؛ از request عمومی استفاده می‌کنیم
+    cleared = client.request("DELETE", "/api/knowledge", json={"source": "داکر"})
+    assert cleared.status_code == 200
+    assert cleared.json()["chunks"] == 0
+
+
+def test_knowledge_rejects_empty_inputs(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    assert client.post("/api/knowledge", json={"text": "  "}).status_code == 400
+    assert client.post("/api/knowledge/search", json={"query": ""}).status_code == 400
+
+
+def test_chat_uses_rag_context_when_kb_populated(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    client.post("/api/knowledge", json={"text": "پایتون برای علم داده عالی است.", "source": "داده"})
+
+    captured: dict = {}
+
+    async def fake_stream(**kwargs):
+        captured.update(kwargs)
+        yield "پاسخ"
+
+    with patch("src.webapp.stream_generate", fake_stream):
+        response = client.post("/api/chat", json={"message": "علم داده با چی خوبه؟"})
+
+    assert response.status_code == 200
+    messages = captured["messages"]
+    assert messages[1]["role"] == "system"
+    assert "علم داده" in messages[1]["content"]
+    # تاریخچه باید پرسش خام را نگه دارد نه زمینهٔ الصاقی
+    history = memory_manager.get_history(WEB_CHAT_ID)
+    assert history[0].content == "علم داده با چی خوبه؟"
+
+
+# ============================================================ صدا در وب
+def test_tts_endpoint_requires_api_key(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    response = client.post("/api/tts", json={"text": "سلام"})
+    # بدون API_KEY → AudioError → 424
+    assert response.status_code == 424
+
+
+def test_tts_endpoint_returns_audio(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager, api_key="sk-test")
+    with patch("src.webapp.synthesize_speech", AsyncMock(return_value=b"MP3")):
+        response = client.post("/api/tts", json={"text": "سلام"})
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/mpeg"
+    assert response.content == b"MP3"
+
+
+def test_stt_endpoint_rejects_empty_body(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager, api_key="sk-test")
+    response = client.post("/api/stt", content=b"")
+    assert response.status_code == 400
+
+
+def test_stt_endpoint_returns_text(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager, api_key="sk-test")
+    with patch("src.webapp.transcribe_audio", AsyncMock(return_value="سلام از میکروفون")):
+        response = client.post("/api/stt?filename=voice.webm", content=b"webm-bytes")
+    assert response.status_code == 200
+    assert response.json()["text"] == "سلام از میکروفون"
+
+
+# ============================================================ خلاصه‌سازی خودکار در وب
+def test_web_chat_triggers_auto_summarize(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+
+    async def fake_stream(**kwargs):
+        yield "پاسخ"
+
+    with (
+        patch("src.webapp.stream_generate", fake_stream),
+        patch("src.webapp.summarize_conversation", AsyncMock(return_value=None)) as mock_sum,
+    ):
+        response = client.post("/api/chat", json={"message": "سلام"})
+
+    assert response.status_code == 200
+    mock_sum.assert_awaited_once()

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from src.moods import get_mood
 from src.personas import PERSONAS, get_persona
 
 log = logging.getLogger("bot.memory")
@@ -37,6 +38,10 @@ class ChatSession:
     messages: list[ChatMessage] = field(default_factory=list)
     # واقعیت‌های ماندگاری که کاربر با /remember ذخیره کرده است
     facts: list[str] = field(default_factory=list)
+    # مزاج فعال (لایهٔ سبک روی شخصیت)؛ "none" یعنی بی‌اثر
+    mood_id: str = "none"
+    # خلاصهٔ فشردهٔ گفتگوهای قدیمی (توسط خلاصه‌سازی خودکار پر می‌شود)
+    summary: str = ""
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
@@ -115,6 +120,8 @@ class MemoryManager:
                     model_override=sess_data.get("model_override"),
                     messages=msgs,
                     facts=facts,
+                    mood_id=sess_data.get("mood_id", "none"),
+                    summary=sess_data.get("summary", ""),
                     created_at=sess_data.get("created_at", ""),
                     updated_at=sess_data.get("updated_at", ""),
                 )
@@ -159,6 +166,8 @@ class MemoryManager:
                     "custom_system_prompt": sess.custom_system_prompt,
                     "model_override": sess.model_override,
                     "facts": sess.facts,
+                    "mood_id": sess.mood_id,
+                    "summary": sess.summary,
                     "created_at": sess.created_at,
                     "updated_at": sess.updated_at,
                     "messages": [
@@ -224,6 +233,54 @@ class MemoryManager:
             session.updated_at = datetime.now(timezone.utc).isoformat()
             self._save()
 
+    def set_mood(self, chat_id: int, mood_id: str) -> str:
+        """تنظیم مزاج چت؛ شناسهٔ معتبرِ نهایی (پس از اعتبارسنجی) را برمی‌گرداند."""
+        mood = get_mood(mood_id)  # ناشناخته → "none"
+        with self._lock:
+            session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
+            session.mood_id = mood.id
+            session.updated_at = datetime.now(timezone.utc).isoformat()
+            self._save()
+            return mood.id
+
+    def get_mood(self, chat_id: int) -> str:
+        with self._lock:
+            session = self._sessions.get(chat_id)
+            return session.mood_id if session else "none"
+
+    def set_summary(self, chat_id: int, summary: str) -> None:
+        """ذخیرهٔ خلاصهٔ فشردهٔ گفتگوهای قدیمی."""
+        with self._lock:
+            session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
+            session.summary = summary.strip()
+            session.updated_at = datetime.now(timezone.utc).isoformat()
+            self._save()
+
+    def get_summary(self, chat_id: int) -> str:
+        with self._lock:
+            session = self._sessions.get(chat_id)
+            return session.summary if session else ""
+
+    def get_condensable_messages(self, chat_id: int, keep_recent: int) -> list[ChatMessage]:
+        """برداشتن و بازگرداندن پیام‌های قدیمی (آن‌چه از آخرین keep_recent پیام است).
+
+        این پیام‌ها از تاریخچه حذف می‌شوند تا دوباره خلاصه نشوند؛ فراخوان
+        (summarizer) آن‌ها را به متن فشرده تبدیل و با set_summary ذخیره می‌کند.
+        """
+        with self._lock:
+            session = self._sessions.get(chat_id)
+            if not session:
+                return []
+            if len(session.messages) <= keep_recent:
+                return []
+            condensable = (
+                session.messages[:-keep_recent] if keep_recent > 0 else list(session.messages)
+            )
+            session.messages = session.messages[-keep_recent:] if keep_recent > 0 else []
+            session.updated_at = datetime.now(timezone.utc).isoformat()
+            self._save()
+            return condensable
+
     def set_model(self, chat_id: int, model_name: str | None) -> None:
         with self._lock:
             session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
@@ -254,6 +311,16 @@ class MemoryManager:
                     "\n\nاطلاعات ماندگاری که کاربر دربارهٔ خود ذخیره کرده است؛ "
                     "همیشه در پاسخ‌ها به آن‌ها احترام بگذار:\n"
                     + "\n".join(f"- {fact}" for fact in session.facts)
+                )
+
+            mood = get_mood(session.mood_id)
+            if mood.prompt_modifier:
+                system_text += f"\n\n{mood.prompt_modifier}"
+
+            if session.summary:
+                system_text += (
+                    "\n\nخلاصهٔ گفتگوهای گذشتهٔ این چت (برای پیوستگی زمینه؛ "
+                    "بدون اینکه عیناً آن را تکرار کنی):\n" + session.summary
                 )
 
             formatted: list[dict] = [{"role": "system", "content": system_text}]
@@ -367,6 +434,8 @@ class MemoryManager:
                 "persona_id": session.persona_id,
                 "model_override": session.model_override,
                 "has_custom_prompt": bool(session.custom_system_prompt),
+                "mood_id": session.mood_id,
+                "has_summary": bool(session.summary),
             }
 
     def list_sessions(self) -> list[dict]:
@@ -379,9 +448,11 @@ class MemoryManager:
                         "chat_id": chat_id,
                         "persona_id": sess.persona_id,
                         "model_override": sess.model_override,
+                        "mood_id": sess.mood_id,
                         "turns": sum(1 for m in sess.messages if m.role == "user"),
                         "messages_count": len(sess.messages),
                         "facts": list(sess.facts),
+                        "has_summary": bool(sess.summary),
                         "updated_at": sess.updated_at,
                     }
                 )

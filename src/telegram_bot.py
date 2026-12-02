@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import logging
 import random
 import re
@@ -16,6 +17,7 @@ from typing import Any
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputFile,
     Update,
     constants,
 )
@@ -34,6 +36,7 @@ from telegram.ext import (
 )
 
 from src.access import AccessPolicy, DailyQuota
+from src.audio import AudioError, synthesize_speech, transcribe_audio
 from src.config import Settings
 from src.formatter import (
     MAX_CHUNK_SIZE,
@@ -53,7 +56,10 @@ from src.llm import (
     strip_thinking_partial,
 )
 from src.memory import MAX_FACTS_PER_SESSION, MemoryManager
+from src.moods import get_mood, list_moods, random_mood
 from src.personas import get_persona, list_personas
+from src.rag import KnowledgeStore
+from src.summarizer import llm_summarize_with, summarize_conversation
 
 log = logging.getLogger("bot.telegram")
 
@@ -179,6 +185,8 @@ class TelegramLLMBot:
         self._model_choices: dict[int, list[str]] = {}
         # آخرین جوک گفته‌شده تا /joke پشت‌سرهم یک جوک را تکرار نکند
         self._last_joke: str | None = None
+        # پایگاه دانش RAG هر چت (ایندکس فایل‌ها + جست‌وجوی معنایی محلی)
+        self.knowledge = KnowledgeStore(chunk_size=settings.rag_chunk_size)
         # allowlist کاربران/چت‌ها، مالک ربات و سهمیهٔ روزانهٔ هر کاربر
         self.access = AccessPolicy.from_settings(settings)
         self.quota = DailyQuota(limit=settings.daily_message_limit)
@@ -294,13 +302,18 @@ class TelegramLLMBot:
         app.add_handler(CommandHandler("remember", self.cmd_remember))
         app.add_handler(CommandHandler("forget", self.cmd_forget))
         app.add_handler(CommandHandler("memories", self.cmd_memories))
+        app.add_handler(CommandHandler("mood", self.cmd_mood))
+        app.add_handler(CommandHandler("tts", self.cmd_tts))
+        app.add_handler(CommandHandler("recall", self.cmd_recall))
+        app.add_handler(CommandHandler("knowledge", self.cmd_knowledge))
 
         # ثبت رویداد دکمه‌های شیشه‌ای
         app.add_handler(CallbackQueryHandler(self.handle_callback))
 
-        # ثبت دریافت پیام متنی، عکس و فایل‌های متنی
+        # ثبت دریافت پیام متنی، عکس، صوت و فایل‌های متنی
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text_message))
         app.add_handler(MessageHandler(filters.PHOTO, self.handle_photo))
+        app.add_handler(MessageHandler(filters.VOICE, self.handle_voice))
         app.add_handler(MessageHandler(filters.Document.ALL, self.handle_document))
 
         self.app = app
@@ -389,11 +402,16 @@ class TelegramLLMBot:
             "• `/remember متن` : ذخیرهٔ یک واقعیت ماندگار که همیشه به یاد می‌ماند 🧠\n"
             "• `/memories` : فهرست واقعیت‌های ماندگار این گفتگو\n"
             "• `/forget شماره یا متن` : حذف یک واقعیت ماندگار\n"
+            "• `/mood` : حالت مزاج — لایهٔ لحن روی شخصیت (شاعرانه، فیلسوفانه، قصه‌گو…) 🎭\n"
+            "• `/recall پرسش` : پرسیدن از پایگاه دانش (فایل‌های ایندکس‌شده) 📚\n"
+            "• `/knowledge` : وضعیت پایگاه دانش؛ پاک‌سازی با `clear`\n"
+            "• `/tts متن` : خواندن متن به‌صورت پیام صوتی 🔊 (نیازمند API_KEY)\n"
             "• `/joke` : یک جوک تازه و بی‌استرس! 😂\n"
             "• `/help` : نمایش همین راهنما\n\n"
             "📎 یک فایل متنی (txt، md، py، json، csv و…) هم می‌توانید بفرستید تا \n"
-            "دربارهٔ محتوایش پاسخ بدهم.\n"
-            "📸 یا یک عکس بفرستید تا ببینم و توصیف کنم!\n\n"
+            "دربارهٔ محتوایش پاسخ بدهم — خودکار برای `/recall` ایندکس می‌شود.\n"
+            "📸 یا یک عکس بفرستید تا ببینم و توصیف کنم!\n"
+            "🎤 یا پیام صوتی بفرستید تا گوش کنم و جواب بدهم (نیازمند API_KEY).\n\n"
             "💡 **نکات کاربردی:**\n"
             "۱. ربات دارای حافظه است؛ یعنی می‌توانید به پیام‌های قبلی ارجاع دهید (مثال: «کد بالا را به پایتون بازنویسی کن»). نکته‌های مهم هم با `/remember` برای همیشه می‌مانند.\n"
             "۲. هر زمان که موضوع صحبت عوض شد، برای عملکرد بهتر از دستور `/new` استفاده کنید (حافظهٔ ماندگار پاک نمی‌شود).\n"
@@ -654,6 +672,211 @@ class TelegramLLMBot:
                 "🤷 این مورد در حافظهٔ ماندگار پیدا نشد؛ فهرست را با `/memories` ببینید.",
             )
 
+    # ---------------------------------------------------------------- حالت مزاج (/mood)
+    async def cmd_mood(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """تغییر حالت مزاج — لایهٔ لحن که روی شخصیت نشانده می‌شود."""
+        chat_id = update.effective_chat.id
+        current = get_mood(self.memory.get_mood(chat_id))
+        args = context.args or []
+
+        if not args:
+            lines = ["🎭 **حالت‌های مزاج** (لایهٔ لحن روی شخصیت):", ""]
+            for mood in list_moods():
+                marker = "✅" if mood.id == current.id else "•"
+                lines.append(
+                    f"{marker} `{mood.id}` {mood.icon} **{mood.name}** — {mood.description}"
+                )
+            lines.append("")
+            lines.append(
+                f"مزاج فعلی: {current.icon} **{current.name}**\n"
+                "استفاده: `/mood poetic` · `/mood random` · `/mood none`"
+            )
+            await self._send_safe_message(update, "\n".join(lines))
+            return
+
+        key = " ".join(args).strip().lower()
+        if key in ("random", "تصادفی", "surprise", "یوه"):
+            mood = random_mood(exclude=None if current.id == "none" else current.id)
+        elif key in ("none", "عادی", "حذف", "off", "خاموش"):
+            self.memory.set_mood(chat_id, "none")
+            await self._send_safe_message(update, "😐 حالت مزاج خاموش شد؛ به لحن پیش‌فرض برگشتیم.")
+            return
+        else:
+            # تطبیق با شناسهٔ انگلیسی یا نام فارسی
+            mood = next(
+                (m for m in list_moods() if m.id == key or m.name == " ".join(args).strip()),
+                None,
+            )
+            if mood is None:
+                await self._send_safe_message(
+                    update, "🤷 این مزاج وجود ندارد؛ فهرست را با `/mood` ببینید."
+                )
+                return
+
+        self.memory.set_mood(chat_id, mood.id)
+        await self._send_safe_message(
+            update,
+            f"{mood.icon} **مزاج عوض شد: {mood.name}!**\n_{mood.description}_\n"
+            "از این پس لحن پاسخ‌ها با همین حال‌وهوا ادامه دارد.",
+        )
+
+    # ---------------------------------------------------------------- متن به گفتار (/tts)
+    async def cmd_tts(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """ساخت پیام صوتی از متن با سرویس TTS سازگار با OpenAI."""
+        chat = update.effective_chat
+        if not context.args:
+            await self._send_safe_message(
+                update,
+                "✍️ استفاده: `/tts سلام، حالت چطور است؟`\n"
+                "متن به‌صورت پیام صوتی ارسال می‌شود. (نیازمند API_KEY)",
+            )
+            return
+        text = " ".join(context.args)
+        try:
+            audio_bytes = await synthesize_speech(
+                api_key=self.settings.api_key,
+                api_base_url=self.settings.api_base_url,
+                text=text,
+                voice=self.settings.tts_voice,
+                model=self.settings.tts_model,
+            )
+        except AudioError as exc:
+            await self._send_safe_message(update, f"🔇 {exc}")
+            return
+        except Exception:
+            log.exception("ساخت گفتار (TTS) ناموفق بود.")
+            await self._send_safe_message(
+                update, "❌ ساخت گفتار ناموفق بود؛ بعداً دوباره تلاش کنید."
+            )
+            return
+
+        is_group = chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
+        try:
+            await context.bot.send_audio(
+                chat_id=chat.id,
+                audio=InputFile(io.BytesIO(audio_bytes), filename="ircbot-tts.mp3"),
+                title="IRCbot",
+                performer="IRCbot",
+                reply_to_message_id=update.message.message_id if is_group else None,
+            )
+        except Exception:
+            log.exception("ارسال پیام صوتی ناموفق بود.")
+            await self._send_safe_message(update, "❌ ارسال پیام صوتی ناموفق بود.")
+
+    # ---------------------------------------------------------------- پایگاه دانش (/recall)
+    async def cmd_recall(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """جست‌وجوی معنایی در پایگاه دانش این چت + پاسخ مدل بر پایهٔ آن."""
+        chat = update.effective_chat
+        chat_id = chat.id
+        if not context.args:
+            await self._send_safe_message(
+                update,
+                "✍️ استفاده: `/recall در آن فایل چه گفته بود؟`\n"
+                "اول یک فایل متنی برایم بفرست (خودکار ایندکس می‌شود)، بعد بپرس.",
+            )
+            return
+        kb = self.knowledge.get(chat_id)
+        if len(kb) == 0:
+            await self._send_safe_message(
+                update,
+                "📭 پایگاه دانش این چت خالی است.\n"
+                "یک فایل متنی بفرست تا ایندکس شود؛ بعد با `/recall` از آن بپرس.",
+            )
+            return
+        query = " ".join(context.args)
+        context_block = kb.format_context(query, k=self.settings.rag_top_k)
+        is_group = chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
+        user = update.effective_user
+        await self._reply_to_text(
+            update,
+            context,
+            chat_id,
+            user.id if user else None,
+            query,
+            is_group,
+            extra_context=context_block,
+        )
+
+    async def cmd_knowledge(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """نمایش وضعیت پایگاه دانش این چت (منابع و تعداد قطعه‌ها)."""
+        chat_id = update.effective_chat.id
+        kb = self.knowledge.get(chat_id)
+        args = [a.lower() for a in (context.args or [])]
+
+        if args and args[0] in ("clear", "پاک"):
+            removed = kb.clear()
+            await self._send_safe_message(update, f"🧹 پایگاه دانش پاک شد ({removed} قطعه حذف شد).")
+            return
+        if len(kb) == 0:
+            await self._send_safe_message(
+                update,
+                "📭 هنوز سند ایندکس‌شده‌ای نداری.\n"
+                "یک فایل متنی بفرست تا خودکار برای جست‌وجوی معنایی ایندکس شود.",
+            )
+            return
+        lines = [f"📚 **پایگاه دانش** ({len(kb)} قطعه):", ""]
+        lines.extend(f"• {src}" for src in kb.sources)
+        lines.append("")
+        lines.append("با `/recall پرسش` از آن بپرس؛ پاک‌سازی با `/knowledge clear`.")
+        await self._send_safe_message(update, "\n".join(lines))
+
+    # ---------------------------------------------------------------- پیام صوتی
+    async def handle_voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """دریافت پیام صوتی، تبدیل به متن و پاسخ مدل دربارهٔ آن."""
+        message = update.message
+        voice = message.voice if message else None
+        if not voice:
+            return
+
+        chat = update.effective_chat
+        chat_id = chat.id
+        is_group = chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
+        bot_username = context.bot.username or ""
+
+        # در گروه فقط با منشن صریح یا ریپلای روی پیام ربات پردازش می‌شود
+        if is_group:
+            is_reply_to_bot, has_mention = self._group_addressing(update, bot_username)
+            if not (has_mention or is_reply_to_bot):
+                return
+
+        try:
+            telegram_file = await context.bot.get_file(voice.file_id)
+            raw = bytes(await telegram_file.download_as_bytearray())
+        except Exception as exc:
+            log.warning("دریافت پیام صوتی ناموفق بود: %s", exc)
+            await self._send_safe_message(
+                update, "❌ دریافت پیام صوتی ناموفق بود؛ دوباره تلاش کنید."
+            )
+            return
+
+        try:
+            text = await transcribe_audio(
+                api_key=self.settings.api_key,
+                api_base_url=self.settings.api_base_url,
+                audio_bytes=raw,
+                filename="voice.ogg",
+                model=self.settings.stt_model,
+            )
+        except AudioError as exc:
+            await self._send_safe_message(update, f"🎤 {exc}")
+            return
+        except Exception:
+            log.exception("تبدیل گفتار به متن ناموفق بود.")
+            await self._send_safe_message(
+                update, "❌ تبدیل گفتار به متن ناموفق بود؛ بعداً دوباره تلاش کنید."
+            )
+            return
+
+        user = update.effective_user
+        await self._reply_to_text(
+            update,
+            context,
+            chat_id,
+            user.id if user else None,
+            f"🎤 (پیام صوتیِ پیاده‌سازی‌شده): {text}",
+            is_group,
+        )
+
     # ---------------------------------------------------------------- دکمه‌های شیشه‌ای
 
     async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -807,6 +1030,7 @@ class TelegramLLMBot:
         user_text: str,
         is_group: bool,
         images: list[str] | None = None,
+        extra_context: str | None = None,
     ) -> None:
         """اعمال سهمیه، قفل چت و فرستادن متن (و در صورت وجود تصویر) به مدل."""
         # سهمیهٔ روزانه: هر پیام واقعی که به مدل می‌رود یک واحد مصرف می‌کند
@@ -828,6 +1052,10 @@ class TelegramLLMBot:
             await self._react(update, "👀")
             self.memory.add_user_message(chat_id, user_text)
             messages = self.memory.get_messages_for_llm(chat_id)
+            if extra_context:
+                # زمینهٔ بازیابی‌شده (RAG) به‌صورت پیام سیستمی می‌چسبد تا
+                # در تاریخچهٔ ماندگار پیام‌ها تکرار نشود
+                messages.insert(1, {"role": "system", "content": extra_context})
             active_model = self.memory.get_model(chat_id, self.settings.model_name)
             if images:
                 # برای تصویر، مدل بیناییِ تنظیم‌شده اولویت دارد
@@ -897,6 +1125,10 @@ class TelegramLLMBot:
         truncated = len(text) > self.settings.max_file_chars
         if truncated:
             text = text[: self.settings.max_file_chars]
+
+        # ایندکس خودکار در پایگاه دانش RAG تا بعداً با /recall از آن پرسید
+        if self.settings.rag_enabled:
+            self.knowledge.get(chat_id).add_text(text, name)
 
         question = (message.caption or "").strip() or "این فایل را تحلیل کن و نکات مهمش را بگو."
         file_block = f"📎 فایل «{name}»:\n```\n{text}\n```"
@@ -1081,6 +1313,9 @@ class TelegramLLMBot:
 
             await self._finalize_reply(update, bot, chat_id, placeholder, is_group, full_reply)
             await self._react(update, "✅")
+            # خلاصه‌سازی خودکار تاریخچهٔ بلند (هرگز جریان پاسخ را نمی‌شکند)
+            if self.settings.auto_summarize:
+                await self._maybe_summarize(chat_id)
 
         except OllamaConnectionError as exc:
             err_msg = (
@@ -1208,6 +1443,31 @@ class TelegramLLMBot:
         if elapsed > 0:
             return eval_count / elapsed
         return 0.0
+
+    async def _maybe_summarize(self, chat_id: int) -> None:
+        """خلاصه‌سازی خودکار تاریخچهٔ بلند؛ خطاها هرگز جریان پاسخ را نمی‌شکنند."""
+        try:
+
+            async def _llm_summarize(transcript: str) -> str:
+                return await llm_summarize_with(
+                    transcript,
+                    host=self.settings.ollama_host,
+                    model=self.memory.get_model(chat_id, self.settings.model_name),
+                    api_key=self.settings.api_key,
+                    api_base_url=self.settings.api_base_url,
+                    api_model=self.settings.api_model,
+                    timeout=min(self.settings.llm_timeout, 20),
+                )
+
+            await summarize_conversation(
+                self.memory,
+                chat_id,
+                threshold=self.settings.summarize_threshold,
+                keep_recent=self.settings.summarize_keep_recent,
+                llm_summarize=_llm_summarize,
+            )
+        except Exception as exc:  # noqa: BLE001 - خلاصه‌سازی نباید پیام را خراب کند
+            log.debug("خلاصه‌سازی خودکار ممکن نبود (نادیده گرفته شد): %s", exc)
 
     def _reconcile_failed_turn(
         self, chat_id: int, received: list[str], assistant_saved: bool

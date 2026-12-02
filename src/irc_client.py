@@ -17,6 +17,7 @@ from src.formatter import tidy_markdown
 from src.jokes import pick_joke
 from src.llm import chat_generate
 from src.memory import MAX_FACTS_PER_SESSION, MemoryManager
+from src.moods import get_mood, list_moods, random_mood
 
 log = logging.getLogger("bot.irc")
 
@@ -106,6 +107,32 @@ class IRCClient:
             return f"🗑️ حذف شد: «{removed}»"
 
         return None
+
+    def _handle_mood_command(self, query: str, chat_id: int) -> str | None:
+        """دستور حالت مزاج (!mood)؛ پاسخ یا None اگر دستور نبود."""
+        parts = query.split(None, 1)
+        if not parts or parts[0].lower() != "!mood":
+            return None
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        current = get_mood(self.memory.get_mood(chat_id))
+
+        if not rest:
+            listing = " | ".join(f"{m.icon} {m.id} ({m.name})" for m in list_moods())
+            return f"🎭 مزاج‌ها: {listing} — فعلی: {current.icon} {current.name}. استفاده: !mood poetic | !mood random | !mood none"
+
+        key = rest.lower()
+        if key in ("random", "تصادفی"):
+            mood = random_mood(exclude=None if current.id == "none" else current.id)
+        elif key in ("none", "عادی", "حذف", "off"):
+            self.memory.set_mood(chat_id, "none")
+            return "😐 حالت مزاج خاموش شد؛ لحن پیش‌فرض برگشت."
+        else:
+            mood = next((m for m in list_moods() if m.id == key or m.name == rest), None)
+            if mood is None:
+                return "🤷 این مزاج وجود ندارد؛ فهرست را با !mood ببینید."
+
+        self.memory.set_mood(chat_id, mood.id)
+        return f"{mood.icon} مزاج عوض شد: {mood.name} — {mood.description}"
 
     async def connect_and_run(self) -> None:
         """اتصال به سرور IRC و تلاش دوباره با backoff تا زمان توقف صریح."""
@@ -376,6 +403,12 @@ class IRCClient:
         memory_reply = self._handle_memory_command(clean_query, chat_id)
         if memory_reply is not None:
             await self.send_privmsg(reply_target, f"{sender}: {memory_reply}")
+            return
+
+        # حالت مزاج (!mood): بدون فراخوانی مدل و بدون مصرف سهمیه
+        mood_reply = self._handle_mood_command(clean_query, chat_id)
+        if mood_reply is not None:
+            await self.send_privmsg(reply_target, f"{sender}: {mood_reply}")
             return
 
         # ذکر بدون متن (مثلاً فقط «IRCAIBot:») نباید به مدل فرستاده شود

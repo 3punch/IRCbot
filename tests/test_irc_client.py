@@ -593,3 +593,29 @@ async def test_irc_memory_commands_are_free_and_instant(sample_settings, memory_
     assert "1. من قهوه‌خوارم" in replies[1]
     assert "حذف شد" in replies[2]
     assert memory_manager.get_facts(chat_id) == []
+
+
+@pytest.mark.asyncio
+async def test_irc_mood_command_is_free_and_changes_mood(sample_settings, memory_manager):
+    client = IRCClient(
+        settings=sample_settings.model_copy(update={"daily_message_limit": 1}),
+        memory=memory_manager,
+    )
+    client.send_privmsg = AsyncMock()
+    nick = sample_settings.irc_nickname
+    chat_id = IRCClient._chat_id_for("bob")
+
+    with patch("src.irc_client.chat_generate", new_callable=AsyncMock) as mock_gen:
+        await client._handle_line(f":bob!user@host PRIVMSG #ai-chat :{nick} !mood")
+        await client._handle_line(f":bob!user@host PRIVMSG #ai-chat :{nick} !mood poetic")
+        await client._handle_line(f":bob!user@host PRIVMSG #ai-chat :{nick} !mood bogus")
+        await client._handle_line(f":bob!user@host PRIVMSG #ai-chat :{nick} !mood none")
+
+    # دستور مزاج نه مدل صدا می‌زند نه سهمیه مصرف می‌کند
+    mock_gen.assert_not_called()
+    assert client.quota.remaining(chat_id) == 1
+    replies = [c.args[1] for c in client.send_privmsg.call_args_list]
+    assert "مزاج‌ها" in replies[0]
+    assert "شاعرانه" in replies[1]
+    assert "وجود ندارد" in replies[2]
+    assert memory_manager.get_mood(chat_id) == "none"

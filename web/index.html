@@ -127,6 +127,56 @@
   .side-actions button { text-align: center; padding: 9px; }
   .side-actions .danger:hover { border-color: var(--danger); color: var(--danger); }
 
+  /* ---------- مزاج و دانش ---------- */
+  .mood-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .mood-chip {
+    border: 1px solid var(--border); background: var(--bg-2); color: var(--text);
+    border-radius: 999px; padding: 5px 11px; cursor: pointer;
+    font-family: inherit; font-size: 12px; transition: all 0.15s;
+  }
+  .mood-chip:hover { border-color: var(--accent-2); transform: translateY(-1px); }
+  .mood-chip.active {
+    border-color: var(--accent-2);
+    background: rgba(0, 212, 170, 0.12);
+    box-shadow: 0 0 10px rgba(0, 212, 170, 0.2);
+  }
+  .kb-textarea {
+    width: 100%; background: var(--bg-3); border: 1px solid var(--border);
+    color: var(--text); border-radius: 10px; padding: 8px 10px;
+    font-family: inherit; font-size: 12.5px; resize: vertical;
+    min-height: 60px; outline: none;
+  }
+  .kb-textarea:focus { border-color: var(--accent); }
+  .kb-form { display: flex; gap: 6px; margin-top: 6px; }
+  .kb-form input {
+    flex: 1; background: var(--bg-3); border: 1px solid var(--border);
+    color: var(--text); border-radius: 8px; padding: 7px 10px;
+    font-family: inherit; font-size: 12.5px; outline: none; min-width: 0;
+  }
+  .kb-form button {
+    border: 1px solid var(--border); background: var(--bg-3); color: var(--text);
+    border-radius: 8px; padding: 7px 12px; cursor: pointer; font-family: inherit; font-size: 12.5px;
+  }
+  .kb-form button:hover { border-color: var(--accent-2); }
+  .kb-sources { display: flex; flex-direction: column; gap: 5px; margin-top: 8px; }
+  .kb-source {
+    display: flex; align-items: center; gap: 6px; font-size: 12px;
+    background: var(--bg-3); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 9px;
+  }
+  .kb-source span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kb-empty { font-size: 12px; color: var(--text-dim); line-height: 1.8; margin-top: 6px; }
+  .speak-btn {
+    border: none; background: none; cursor: pointer; font-size: 13px;
+    opacity: 0.55; transition: opacity 0.15s; padding: 0 2px;
+  }
+  .speak-btn:hover { opacity: 1; }
+  #mic.recording {
+    background: linear-gradient(135deg, #f85149, #d29922);
+    animation: pulse 1s infinite;
+  }
+  @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(248,81,73,0.5); } 50% { box-shadow: 0 0 0 8px rgba(248,81,73,0); } }
+
   .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .stat-card {
     background: var(--bg-3); border: 1px solid var(--border);
@@ -317,6 +367,7 @@
     <div class="composer">
       <div class="composer-inner">
         <textarea id="input" rows="1" placeholder="پیامت را بنویس… (Enter ارسال، Shift+Enter خط جدید)"></textarea>
+        <button id="mic" title="ضبط صوتی (تبدیل به متن)">🎤</button>
         <button id="send" title="ارسال">⟵</button>
       </div>
       <div class="hint">پاسخ‌ها به‌صورت زندهٔجریانی نمایش داده می‌شوند — بدون نیاز به رفرش</div>
@@ -330,12 +381,31 @@
     </div>
 
     <div class="side-section">
+      <h2>🎨 مزاج <span id="mood-current" style="color:var(--accent-2);font-size:11px"></span></h2>
+      <div class="mood-row" id="mood-row"></div>
+    </div>
+
+    <div class="side-section">
       <h2>🧠 حافظهٔ ماندگار <span id="facts-count" style="color:var(--accent-2)"></span></h2>
       <div class="facts-list" id="facts-list"></div>
       <form class="fact-form" id="fact-form">
         <input id="fact-input" placeholder="مثلاً: اسمم سارا است" maxlength="200">
         <button type="submit" title="ذخیره">＋</button>
       </form>
+    </div>
+
+    <div class="side-section">
+      <h2>📚 پایگاه دانش <span id="kb-count" style="color:var(--accent-2);font-size:11px"></span></h2>
+      <textarea class="kb-textarea" id="kb-text" placeholder="متنی را این‌جا پیست کن تا برای پرسش‌های بعدی ایندکس شود…"></textarea>
+      <div class="kb-form">
+        <input id="kb-source" placeholder="نام سند (اختیاری)" maxlength="80">
+        <button id="kb-add" type="button">ایندکس</button>
+      </div>
+      <div class="kb-form">
+        <input id="kb-query" placeholder="جست‌وجو در دانش…">
+        <button id="kb-search" type="button">🔎</button>
+      </div>
+      <div class="kb-sources" id="kb-sources"></div>
     </div>
 
     <div class="side-section">
@@ -431,6 +501,14 @@ function addMessage(role, text) {
   const bubble = document.createElement("div");
   bubble.className = "bubble";
   bubble.innerHTML = renderMarkdown(text);
+  if (role === "bot" && text.trim()) {
+    const speak = document.createElement("button");
+    speak.className = "speak-btn";
+    speak.title = "خواندن با صدای بلند (TTS)";
+    speak.textContent = "🔊";
+    speak.onclick = () => speakText(text);
+    bubble.appendChild(speak);
+  }
   wrap.append(avatar, bubble);
   chatEl.appendChild(wrap);
   scrollDown();
@@ -567,6 +645,176 @@ async function pickPersona(id) {
   refreshStatus();
 }
 
+/* ---------- مزاج ---------- */
+let currentMood = "none";
+async function loadMoods() {
+  const res = await api("/api/moods");
+  if (!res.ok) return;
+  const data = await res.json();
+  currentMood = data.current.id;
+  document.getElementById("mood-current").textContent =
+    data.current.id === "none" ? "" : `${data.current.icon} ${data.current.name}`;
+  const row = document.getElementById("mood-row");
+  row.innerHTML = "";
+  const off = document.createElement("button");
+  off.className = "mood-chip" + (currentMood === "none" ? " active" : "");
+  off.textContent = "😐 عادی";
+  off.onclick = () => pickMood("none");
+  row.appendChild(off);
+  data.available.forEach(m => {
+    const chip = document.createElement("button");
+    chip.className = "mood-chip" + (m.id === currentMood ? " active" : "");
+    chip.textContent = `${m.icon} ${m.name}`;
+    chip.title = m.description;
+    chip.onclick = () => pickMood(m.id);
+    row.appendChild(chip);
+  });
+  const rnd = document.createElement("button");
+  rnd.className = "mood-chip";
+  rnd.textContent = "🎲 تصادفی";
+  rnd.onclick = () => pickMood("random");
+  row.appendChild(rnd);
+}
+
+async function pickMood(id) {
+  const res = await api("/api/mood", { method: "POST", body: JSON.stringify({ mood_id: id }) });
+  if (!res.ok) return;
+  await loadMoods();
+}
+
+/* ---------- پایگاه دانش (RAG) ---------- */
+async function loadKnowledge() {
+  const res = await api("/api/knowledge");
+  if (!res.ok) return;
+  const data = await res.json();
+  document.getElementById("kb-count").textContent =
+    data.chunks ? `${faNum(data.chunks)} قطعه` : "";
+  const box = document.getElementById("kb-sources");
+  box.innerHTML = "";
+  if (!data.chunks) {
+    box.innerHTML = `<div class="kb-empty">سندی ایندکس نشده. متن را بالا پیست کن یا در تلگرام فایل بفرست؛ بعد با «🔎» یا `/recall` از آن بپرس.</div>`;
+    return;
+  }
+  data.sources.forEach(srcLine => {
+    const name = srcLine.replace(/\s*\(\d+\s*قطعه\)$/, "");
+    const item = document.createElement("div");
+    item.className = "kb-source";
+    const span = document.createElement("span");
+    span.textContent = srcLine;
+    const del = document.createElement("button");
+    del.className = "fact-del";
+    del.textContent = "✕";
+    del.title = "حذف این سند";
+    del.onclick = async () => {
+      await api("/api/knowledge", { method: "DELETE", body: JSON.stringify({ source: name }) });
+      loadKnowledge();
+    };
+    item.append(span, del);
+    box.appendChild(item);
+  });
+}
+
+document.getElementById("kb-add").addEventListener("click", async () => {
+  const text = document.getElementById("kb-text").value.trim();
+  if (!text) return;
+  const source = document.getElementById("kb-source").value.trim() || "web-input";
+  const res = await api("/api/knowledge", { method: "POST", body: JSON.stringify({ text, source }) });
+  if (res.ok) {
+    document.getElementById("kb-text").value = "";
+    document.getElementById("kb-source").value = "";
+    loadKnowledge();
+  }
+});
+
+async function searchKnowledge() {
+  const query = document.getElementById("kb-query").value.trim();
+  if (!query) return;
+  const res = await api("/api/knowledge/search", { method: "POST", body: JSON.stringify({ query }) });
+  if (!res.ok) return;
+  const data = await res.json();
+  const box = document.getElementById("kb-sources");
+  box.innerHTML = "";
+  if (!data.results.length) {
+    box.innerHTML = `<div class="kb-empty">چیزی برای «${escapeHtml(query)}» پیدا نشد.</div>`;
+    return;
+  }
+  data.results.forEach((r, i) => {
+    const item = document.createElement("div");
+    item.className = "kb-source";
+    item.style.display = "block";
+    item.innerHTML = `<b>${i + 1}. ${escapeHtml(r.source)}</b> <span style="color:var(--accent-2)">${r.score.toFixed(2)}</span><br>${escapeHtml(r.text.slice(0, 220))}`;
+    box.appendChild(item);
+  });
+}
+document.getElementById("kb-search").addEventListener("click", searchKnowledge);
+document.getElementById("kb-query").addEventListener("keydown", e => {
+  if (e.key === "Enter") { e.preventDefault(); searchKnowledge(); }
+});
+
+/* ---------- صدا (TTS / STT) ---------- */
+async function speakText(text) {
+  try {
+    const res = await api("/api/tts", { method: "POST", body: JSON.stringify({ text: text.slice(0, 2000) }) });
+    if (!res.ok) {
+      const detail = res.status === 424 ? "سرویس صوتی پیکربندی نشده (API_KEY لازم است)." : "ساخت گفتار ناموفق بود.";
+      alert("🔇 " + detail);
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    audio.onended = () => URL.revokeObjectURL(url);
+    audio.play().catch(() => URL.revokeObjectURL(url));
+  } catch { /* مودال توکن یا خطای شبکه */ }
+}
+
+let mediaRecorder = null;
+let recordedChunks = [];
+const micBtn = document.getElementById("mic");
+
+micBtn.addEventListener("click", async () => {
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    mediaRecorder.stop();
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    recordedChunks = [];
+    mediaRecorder = new MediaRecorder(stream);
+    mediaRecorder.ondataavailable = e => { if (e.data.size) recordedChunks.push(e.data); };
+    mediaRecorder.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop());
+      micBtn.classList.remove("recording");
+      micBtn.textContent = "🎤";
+      const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+      micBtn.disabled = true;
+      try {
+        const res = await api("/api/stt?filename=voice.webm", {
+          method: "POST",
+          headers: { "Content-Type": blob.type || "audio/webm" },
+          body: blob,
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.text) inputEl.value = (inputEl.value ? inputEl.value + " " : "") + data.text;
+          inputEl.focus();
+        } else if (res.status === 424) {
+          alert("🎤 سرویس تبدیل گفتار پیکربندی نشده (API_KEY لازم است).");
+        } else {
+          alert("🎤 تبدیل گفتار ناموفق بود.");
+        }
+      } finally {
+        micBtn.disabled = false;
+      }
+    };
+    mediaRecorder.start();
+    micBtn.classList.add("recording");
+    micBtn.textContent = "⏹";
+  } catch {
+    alert("🎤 دسترسی میکروفون ممکن نشد؛ مرورگر اجازه نداد.");
+  }
+});
+
 /* ---------- حافظهٔ ماندگار ---------- */
 async function loadFacts() {
   const res = await api("/api/sessions");
@@ -678,7 +926,7 @@ inputEl.addEventListener("input", () => {
 /* ---------- راه‌اندازی ---------- */
 async function boot() {
   try {
-    await Promise.all([refreshStatus(), loadPersonas(), refreshStats()]);
+    await Promise.all([refreshStatus(), loadPersonas(), refreshStats(), loadMoods(), loadKnowledge()]);
     const res = await api("/api/history");
     if (res.ok) {
       const history = await res.json();

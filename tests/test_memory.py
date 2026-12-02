@@ -247,3 +247,74 @@ def test_facts_survive_session_clear(memory_manager):
     memory_manager.clear(chat_id)
     assert memory_manager.get_facts(chat_id) == ["ماندگار"]
     assert memory_manager.get_stats(chat_id)["turns"] == 0
+
+
+# ============================================================ مزاج و خلاصه (Mood & Summary)
+def test_mood_defaults_to_none_and_is_settable(memory_manager):
+    chat_id = 6100
+    assert memory_manager.get_mood(chat_id) == "none"
+    resolved = memory_manager.set_mood(chat_id, "poetic")
+    assert resolved == "poetic"
+    assert memory_manager.get_mood(chat_id) == "poetic"
+
+
+def test_set_mood_invalid_falls_back_to_none(memory_manager):
+    chat_id = 6101
+    assert memory_manager.set_mood(chat_id, "چاپلوس") == "none"
+    assert memory_manager.get_mood(chat_id) == "none"
+
+
+def test_mood_injected_into_system_prompt(memory_manager):
+    chat_id = 6102
+    memory_manager.set_mood(chat_id, "storyteller")
+    memory_manager.add_user_message(chat_id, "سلام")
+    system_text = memory_manager.get_messages_for_llm(chat_id)[0]["content"]
+    assert "قصه" in system_text
+
+
+def test_mood_persists_across_reload(temp_state_dir):
+    manager_a = MemoryManager(state_dir=temp_state_dir, max_turns=5)
+    manager_a.set_mood(888, "noir")
+
+    manager_b = MemoryManager(state_dir=temp_state_dir, max_turns=5)
+    assert manager_b.get_mood(888) == "noir"
+
+
+def test_summary_set_get_and_prompt_injection(memory_manager):
+    chat_id = 6103
+    assert memory_manager.get_summary(chat_id) == ""
+    memory_manager.set_summary(chat_id, "کاربر درباره پروژه‌اش پرسید.")
+    memory_manager.add_user_message(chat_id, "بعدش؟")
+    system_text = memory_manager.get_messages_for_llm(chat_id)[0]["content"]
+    assert "خلاصهٔ گفتگوهای گذشته" in system_text
+    assert "پروژه‌اش" in system_text
+
+
+def test_get_condensable_messages_removes_old_keeps_recent(memory_manager):
+    chat_id = 6104
+    for i in range(10):
+        memory_manager.add_user_message(chat_id, f"پیام {i}")
+    condensable = memory_manager.get_condensable_messages(chat_id, keep_recent=4)
+    assert len(condensable) == 6
+    assert condensable[0].content == "پیام 0"
+    # پیام‌های قدیمی حذف شده و ۴ آخر مانده‌اند
+    remaining = memory_manager.get_history(chat_id)
+    assert len(remaining) == 4
+    assert remaining[-1].content == "پیام 9"
+
+
+def test_get_condensable_below_keep_recent_is_noop(memory_manager):
+    chat_id = 6105
+    memory_manager.add_user_message(chat_id, "یکی")
+    assert memory_manager.get_condensable_messages(chat_id, keep_recent=4) == []
+    assert len(memory_manager.get_history(chat_id)) == 1
+
+
+def test_clear_keeps_mood_and_summary(memory_manager):
+    chat_id = 6106
+    memory_manager.set_mood(chat_id, "energetic")
+    memory_manager.set_summary(chat_id, "خلاصه")
+    memory_manager.add_user_message(chat_id, "سلام")
+    memory_manager.clear(chat_id)
+    assert memory_manager.get_mood(chat_id) == "energetic"
+    assert memory_manager.get_summary(chat_id) == "خلاصه"

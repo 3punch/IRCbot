@@ -100,6 +100,24 @@ class Settings(BaseSettings):
     # توکن محافظ داشبورد؛ خالی = بدون احراز هویت (فقط استفادهٔ شخصی/محلی)
     web_token: str = Field(default="", alias="WEB_TOKEN")
 
+    # [خلاصه‌سازی خودکار] فشرده‌سازی تاریخچهٔ بلند به‌جای بریدنِ کور
+    auto_summarize: bool = Field(default=True, alias="AUTO_SUMMARIZE")
+    # آستانهٔ تعداد پیام که بالاتر از آن، قدیمی‌ها خلاصه می‌شوند
+    summarize_threshold: int = Field(default=16, ge=4, le=200, alias="SUMMARIZE_THRESHOLD")
+    # تعداد پیام‌های آخر که همیشه دست‌نخورده می‌مانند
+    summarize_keep_recent: int = Field(default=6, ge=2, le=50, alias="SUMMARIZE_KEEP_RECENT")
+
+    # [پایگاه دانش RAG] ایندکس فایل‌ها و جست‌وجوی معنایی (TF-IDF محلی)
+    rag_enabled: bool = Field(default=True, alias="RAG_ENABLED")
+    rag_chunk_size: int = Field(default=1200, ge=200, le=8000, alias="RAG_CHUNK_SIZE")
+    rag_top_k: int = Field(default=3, ge=1, le=10, alias="RAG_TOP_K")
+
+    # [صدا] مدل‌های STT/TTS سازگار با OpenAI (نیازمند API_KEY)
+    stt_model: str = Field(default="whisper-1", alias="STT_MODEL")
+    tts_model: str = Field(default="tts-1", alias="TTS_MODEL")
+    # صدای TTS: alloy, echo, fable, onyx, nova, shimmer
+    tts_voice: str = Field(default="alloy", alias="TTS_VOICE")
+
     @field_validator("ollama_host")
     @classmethod
     def strip_slash(cls, v: str) -> str:

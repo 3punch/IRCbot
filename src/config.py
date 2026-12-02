@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     api_base_url: str = Field(default="https://api.groq.com/openai/v1", alias="API_BASE_URL")
     api_model: str = Field(default="llama-3.3-70b-versatile", alias="API_MODEL")
 
+    # مدل بینایی (vision) برای تحلیل عکس‌ها؛ خالی = از مدل فعال استفاده می‌شود
+    # (مدل باید از vision پشتیبانی کند، مانند llava یا qwen2.5-vl)
+    vision_model: str = Field(default="", alias="VISION_MODEL")
+    # نمایش سرعت تولید توکن در پایان پاسخ‌های جریانی
+    show_speed_stats: bool = Field(default=True, alias="SHOW_SPEED_STATS")
+
     # حافظه گفتگو
     max_history_turns: int = Field(default=15, ge=1, le=100, alias="MAX_HISTORY_TURNS")
     # سقف تعداد نشست‌هایی که روی دیسک نگه داشته می‌شوند؛ مازاد بر آن،

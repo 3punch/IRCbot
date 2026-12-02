@@ -566,3 +566,30 @@ async def test_irc_tidies_messy_model_markdown(sample_settings, memory_manager):
     assert "##" not in reply
     history = memory_manager.get_history(IRCClient._chat_id_for("alice"))
     assert history[-1].content == "پاسخ تمیز"
+
+
+@pytest.mark.asyncio
+async def test_irc_memory_commands_are_free_and_instant(sample_settings, memory_manager):
+    client = IRCClient(
+        settings=sample_settings.model_copy(update={"daily_message_limit": 1}),
+        memory=memory_manager,
+    )
+    client.send_privmsg = AsyncMock()
+    nick = sample_settings.irc_nickname
+    chat_id = IRCClient._chat_id_for("alice")
+
+    with patch("src.irc_client.chat_generate", new_callable=AsyncMock) as mock_gen:
+        await client._handle_line(
+            f":alice!user@host PRIVMSG #ai-chat :{nick} !remember من قهوه‌خوارم"
+        )
+        await client._handle_line(f":alice!user@host PRIVMSG #ai-chat :{nick} !memories")
+        await client._handle_line(f":alice!user@host PRIVMSG #ai-chat :{nick} !forget 1")
+
+    # این دستورهای حافظه نه مدل صدا می‌زنند نه سهمیه مصرف می‌کنند
+    mock_gen.assert_not_called()
+    assert client.quota.remaining(chat_id) == 1
+    replies = [c.args[1] for c in client.send_privmsg.call_args_list]
+    assert "قهوه‌خوارم" in replies[0]
+    assert "1. من قهوه‌خوارم" in replies[1]
+    assert "حذف شد" in replies[2]
+    assert memory_manager.get_facts(chat_id) == []

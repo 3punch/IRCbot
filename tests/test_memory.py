@@ -180,3 +180,70 @@ def test_default_persona_applies_to_new_sessions(temp_state_dir):
         state_dir=temp_state_dir, max_turns=5, default_persona="no-such-persona"
     )
     assert fallback.default_persona == "general"
+
+
+# ============================================================ حافظهٔ ماندگار (real facts)
+def test_add_fact_and_get_facts(memory_manager):
+    chat_id = 4242
+    assert memory_manager.add_fact(chat_id, "من پایتونی‌ام") == "added"
+    assert memory_manager.add_fact(chat_id, "تهران را دوست دارم") == "added"
+    assert memory_manager.get_facts(chat_id) == ["من پایتونی‌ام", "تهران را دوست دارم"]
+
+
+def test_add_duplicate_fact_is_rejected(memory_manager):
+    chat_id = 4243
+    memory_manager.add_fact(chat_id, "زبانم فارسی است")
+    assert memory_manager.add_fact(chat_id, "زبانم فارسی است") == "duplicate"
+    assert memory_manager.get_facts(chat_id) == ["زبانم فارسی است"]
+
+
+def test_add_fact_respects_max(memory_manager):
+    chat_id = 4244
+    for i in range(20):
+        assert memory_manager.add_fact(chat_id, f"واقعیت {i}") == "added"
+    assert memory_manager.add_fact(chat_id, "واقعیت ۲۱") == "full"
+
+
+def test_forget_fact_by_number(memory_manager):
+    chat_id = 4245
+    memory_manager.add_fact(chat_id, "اولی")
+    memory_manager.add_fact(chat_id, "دومی")
+    removed = memory_manager.forget_fact(chat_id, "1")
+    assert removed == "اولی"
+    assert memory_manager.get_facts(chat_id) == ["دومی"]
+
+
+def test_forget_fact_by_exact_text_and_missing(memory_manager):
+    chat_id = 4246
+    memory_manager.add_fact(chat_id, "متن دقیق")
+    assert memory_manager.forget_fact(chat_id, "متن دقیق") == "متن دقیق"
+    assert memory_manager.get_facts(chat_id) == []
+    assert memory_manager.forget_fact(chat_id, "۹۹") is None
+
+
+def test_facts_are_injected_into_llm_system_prompt(memory_manager):
+    chat_id = 4247
+    memory_manager.add_user_message(chat_id, "سلام")
+    memory_manager.add_fact(chat_id, "کاربرگیاه‌خوار است")
+    messages = memory_manager.get_messages_for_llm(chat_id)
+    system_text = messages[0]["content"]
+    assert "گیاه‌خوار است" in system_text
+
+
+def test_facts_persist_across_reload(temp_state_dir):
+    # add_fact خودش روی دیسک ذخیره می‌کند؛ بارگذاری مجدد باید آن را برگرداند
+    manager_a = MemoryManager(state_dir=temp_state_dir, max_turns=5)
+    manager_a.add_fact(777, "واقعیتِ ماندگار")
+
+    manager_b = MemoryManager(state_dir=temp_state_dir, max_turns=5)
+    assert manager_b.get_facts(777) == ["واقعیتِ ماندگار"]
+
+
+def test_facts_survive_session_clear(memory_manager):
+    # /new حافظهٔ گفتگو را پاک می‌کند اما واقعیت‌های ماندگار باید بمانند
+    chat_id = 4248
+    memory_manager.add_user_message(chat_id, "سلام")
+    memory_manager.add_fact(chat_id, "ماندگار")
+    memory_manager.clear(chat_id)
+    assert memory_manager.get_facts(chat_id) == ["ماندگار"]
+    assert memory_manager.get_stats(chat_id)["turns"] == 0

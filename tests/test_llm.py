@@ -341,7 +341,17 @@ async def test_iter_openai_sse_deltas_skips_malformed_choices():
 def test_ollama_stats_tolerates_null_fields():
     # اولاما در بعضی حالت‌ها فیلدهای آماری را null برمی‌گرداند؛ قبلاً TypeError می‌داد
     stats = ollama_stats({"total_duration": None, "prompt_eval_count": None, "eval_count": None})
-    assert stats == {"total_duration_ms": 0, "prompt_eval_count": 0, "eval_count": 0}
+    assert stats == {
+        "total_duration_ms": 0,
+        "prompt_eval_count": 0,
+        "eval_count": 0,
+        "tokens_per_sec": 0.0,
+    }
+
+
+def test_ollama_stats_computes_tokens_per_sec():
+    stats = ollama_stats({"eval_count": 100, "eval_duration": 2_000_000_000})
+    assert stats["tokens_per_sec"] == 50.0
 
 
 @pytest.mark.asyncio
@@ -378,3 +388,51 @@ async def test_chat_generate_api_malformed_response_raises_llm_error():
                 model="test-model",
                 messages=[{"role": "user", "content": "سلام"}],
             )
+
+
+@pytest.mark.asyncio
+async def test_iter_ollama_deltas_captures_done_chunk_meta():
+    lines = [
+        '{"message": {"content": "سلام"}}',
+        '{"done": true, "eval_count": 42, "eval_duration": 1000000000}',
+    ]
+    meta: dict = {}
+    deltas = [d async for d in iter_ollama_deltas(_as_lines(lines), meta)]
+    assert deltas == ["سلام"]
+    assert meta == {"eval_count": 42, "eval_duration": 1_000_000_000}
+
+
+@pytest.mark.asyncio
+async def test_iter_openai_sse_deltas_captures_usage():
+    lines = [
+        'data: {"choices": [{"delta": {"content": "سلام"}}]}',
+        'data: {"choices": [], "usage": {"completion_tokens": 7}}',
+        "data: [DONE]",
+    ]
+    meta: dict = {}
+    deltas = [d async for d in iter_openai_sse_deltas(_as_lines(lines), meta)]
+    assert deltas == ["سلام"]
+    assert meta == {"eval_count": 7}
+
+
+def test_to_openai_messages_converts_ollama_style_images():
+    from src.llm import _to_openai_messages
+
+    messages = [
+        {"role": "system", "content": "پرامپت"},
+        {"role": "user", "content": "این چیه؟", "images": ["QUJD"]},
+    ]
+    converted = _to_openai_messages(messages)
+    assert converted[0] == {"role": "system", "content": "پرامپت"}
+    assert converted[1]["role"] == "user"
+    parts = converted[1]["content"]
+    assert parts[0] == {"type": "text", "text": "این چیه؟"}
+    assert parts[1]["type"] == "image_url"
+    assert parts[1]["image_url"]["url"] == "data:image/jpeg;base64,QUJD"
+
+
+def test_to_openai_messages_passes_text_through():
+    from src.llm import _to_openai_messages
+
+    messages = [{"role": "user", "content": "سلام"}]
+    assert _to_openai_messages(messages) == messages

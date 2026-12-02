@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import random
 import re
@@ -51,7 +52,7 @@ from src.llm import (
     stream_generate,
     strip_thinking_partial,
 )
-from src.memory import MemoryManager
+from src.memory import MAX_FACTS_PER_SESSION, MemoryManager
 from src.personas import get_persona, list_personas
 
 log = logging.getLogger("bot.telegram")
@@ -139,6 +140,7 @@ SUPPORTED_DOCUMENT_SUFFIXES = frozenset(
     }
 )
 MAX_DOCUMENT_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 
 def _decode_document(raw: bytes) -> str:
@@ -289,12 +291,16 @@ class TelegramLLMBot:
         app.add_handler(CommandHandler("undo", self.cmd_undo))
         app.add_handler(CommandHandler("id", self.cmd_id))
         app.add_handler(CommandHandler("joke", self.cmd_joke))
+        app.add_handler(CommandHandler("remember", self.cmd_remember))
+        app.add_handler(CommandHandler("forget", self.cmd_forget))
+        app.add_handler(CommandHandler("memories", self.cmd_memories))
 
         # ثبت رویداد دکمه‌های شیشه‌ای
         app.add_handler(CallbackQueryHandler(self.handle_callback))
 
-        # ثبت دریافت پیام متنی و فایل‌های متنی
+        # ثبت دریافت پیام متنی، عکس و فایل‌های متنی
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text_message))
+        app.add_handler(MessageHandler(filters.PHOTO, self.handle_photo))
         app.add_handler(MessageHandler(filters.Document.ALL, self.handle_document))
 
         self.app = app
@@ -357,6 +363,8 @@ class TelegramLLMBot:
             f"🔹 **شخصیت فعال:** {active_persona.icon} {active_persona.name}\n\n"
             "✨ **قابلیت‌ها:**\n"
             "• حافظه مکالمه و پاسخ‌دهی پیوسته به گفتگوها\n"
+            "• حافظهٔ ماندگار با `/remember`؛ چیزهایی که باید همیشه یادم بماند\n"
+            "• تحلیل عکس و فایل 📸📎\n"
             "• پاسخ به سوالات علمی، برنامه‌نویسی، نگارش، تحلیل و ترجمه\n"
             "• پشتیبانی از مدل‌های استدلالی (مانند DeepSeek-R1 و Qwen 2.5)\n"
             "• تغییر سریع شخصیت یا مدل با دکمه‌های شیشه‌ای\n"
@@ -378,13 +386,17 @@ class TelegramLLMBot:
             "• `/export` : دریافت تاریخچه گفتگو به صورت فایل Markdown\n"
             "• `/undo` : حذف آخرین نوبت گفتگو (پرسش و پاسخ اخیر)\n"
             "• `/id` : نمایش شناسهٔ عددی چت و کاربر (برای تنظیم فهرست دسترسی)\n"
+            "• `/remember متن` : ذخیرهٔ یک واقعیت ماندگار که همیشه به یاد می‌ماند 🧠\n"
+            "• `/memories` : فهرست واقعیت‌های ماندگار این گفتگو\n"
+            "• `/forget شماره یا متن` : حذف یک واقعیت ماندگار\n"
             "• `/joke` : یک جوک تازه و بی‌استرس! 😂\n"
             "• `/help` : نمایش همین راهنما\n\n"
             "📎 یک فایل متنی (txt، md، py، json، csv و…) هم می‌توانید بفرستید تا \n"
-            "دربارهٔ محتوایش پاسخ بدهم.\n\n"
+            "دربارهٔ محتوایش پاسخ بدهم.\n"
+            "📸 یا یک عکس بفرستید تا ببینم و توصیف کنم!\n\n"
             "💡 **نکات کاربردی:**\n"
-            "۱. ربات دارای حافظه است؛ یعنی می‌توانید به پیام‌های قبلی ارجاع دهید (مثال: «کد بالا را به پایتون بازنویسی کن»).\n"
-            "۲. هر زمان که موضوع صحبت عوض شد، برای عملکرد بهتر از دستور `/new` استفاده کنید.\n"
+            "۱. ربات دارای حافظه است؛ یعنی می‌توانید به پیام‌های قبلی ارجاع دهید (مثال: «کد بالا را به پایتون بازنویسی کن»). نکته‌های مهم هم با `/remember` برای همیشه می‌مانند.\n"
+            "۲. هر زمان که موضوع صحبت عوض شد، برای عملکرد بهتر از دستور `/new` استفاده کنید (حافظهٔ ماندگار پاک نمی‌شود).\n"
             "۳. تمام کدهای برنامه‌نویسی در قالب بلوک‌های خوانا با قابلیت کپی آسان ارسال می‌شوند."
         )
         await self._send_safe_message(update, text)
@@ -578,6 +590,70 @@ class TelegramLLMBot:
             f"😂 {self._last_joke}\n\n_بیشتر می‌خوای؟ مستقیم ازم بپرس یا یه `/joke` دیگه بزن!_",
         )
 
+    # ---------------------------------------------------------------- حافظهٔ ماندگار
+
+    async def cmd_remember(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """ذخیرهٔ یک واقعیت ماندگار که در همهٔ گفتگوهای آینده به یاد می‌ماند."""
+        chat_id = update.effective_chat.id
+        if not context.args:
+            await self._send_safe_message(
+                update,
+                "✍️ استفاده: `/remember من برنامه‌نویس پایتون هستم`\n"
+                "این اطلاعات در همهٔ گفتگوهای آیندهٔ این چت به یاد می‌ماند.",
+            )
+            return
+        fact = " ".join(context.args)
+        status = self.memory.add_fact(chat_id, fact)
+        if status == "duplicate":
+            await self._send_safe_message(update, "🤓 این واقعیت قبلاً ذخیره شده است.")
+        elif status == "full":
+            await self._send_safe_message(
+                update,
+                f"📚 سقف {MAX_FACTS_PER_SESSION} واقعیت ماندگار پر است؛ "
+                "با `/forget` قدیمی‌ها را پاک کنید.",
+            )
+        else:
+            await self._send_safe_message(
+                update,
+                "🧠 **ذخیره شد!** این نکته در همهٔ گفتگوهای آیندهٔ این چت به یاد می‌ماند:\n\n"
+                f"«{fact}»",
+            )
+
+    async def cmd_memories(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """نمایش فهرست واقعیت‌های ماندگار این گفتگو."""
+        chat_id = update.effective_chat.id
+        facts = self.memory.get_facts(chat_id)
+        if not facts:
+            await self._send_safe_message(
+                update,
+                "📭 هنوز واقعیت ماندگاری ذخیره نکرده‌اید.\n"
+                "با `/remember متن` چیزی را برای همیشه به خاطر بسپارم!",
+            )
+            return
+        lines = ["🧠 **حافظهٔ ماندگار این گفتگو:**\n"]
+        lines.extend(f"{i}. {fact}" for i, fact in enumerate(facts, 1))
+        lines.append("\n_حذف با `/forget شماره` یا `/forget متن دقیق`_")
+        await self._send_safe_message(update, "\n".join(lines))
+
+    async def cmd_forget(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """حذف یک واقعیت ماندگار با شماره یا متن دقیق."""
+        chat_id = update.effective_chat.id
+        if not context.args:
+            await self._send_safe_message(
+                update,
+                "استفاده: `/forget 1` (شماره از `/memories`) یا `/forget متن دقیق`",
+            )
+            return
+        key = " ".join(context.args)
+        removed = self.memory.forget_fact(chat_id, key)
+        if removed is not None:
+            await self._send_safe_message(update, f"🗑️ «{removed}» از حافظهٔ ماندگار حذف شد.")
+        else:
+            await self._send_safe_message(
+                update,
+                "🤷 این مورد در حافظهٔ ماندگار پیدا نشد؛ فهرست را با `/memories` ببینید.",
+            )
+
     # ---------------------------------------------------------------- دکمه‌های شیشه‌ای
 
     async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -730,8 +806,9 @@ class TelegramLLMBot:
         user_id: int | None,
         user_text: str,
         is_group: bool,
+        images: list[str] | None = None,
     ) -> None:
-        """اعمال سهمیه، قفل چت و فرستادن متن به مدل به صورت جریانی."""
+        """اعمال سهمیه، قفل چت و فرستادن متن (و در صورت وجود تصویر) به مدل."""
         # سهمیهٔ روزانه: هر پیام واقعی که به مدل می‌رود یک واحد مصرف می‌کند
         if not self.quota.try_consume(user_id):
             log.info("سهمیهٔ روزانهٔ کاربر %s تمام شد (چت %s).", user_id, chat_id)
@@ -747,9 +824,15 @@ class TelegramLLMBot:
         # پیام‌های هم‌زمان یک چت پشت سر هم پردازش می‌شوند تا چند فراخوانی موازی مدل
         # ساخته نشود و ترتیب پرسش/پاسخ در حافظه به‌هم نریزد
         async with self._lock_for(chat_id):
+            # ری‌اکشن «دیدم!» به پیام کاربر؛ نشانهٔ زندهٔ شروع پردازش
+            await self._react(update, "👀")
             self.memory.add_user_message(chat_id, user_text)
             messages = self.memory.get_messages_for_llm(chat_id)
             active_model = self.memory.get_model(chat_id, self.settings.model_name)
+            if images:
+                # برای تصویر، مدل بیناییِ تنظیم‌شده اولویت دارد
+                active_model = self.settings.vision_model or active_model
+                self._attach_images(messages, images)
             await self._stream_reply(
                 update=update,
                 context=context,
@@ -758,6 +841,14 @@ class TelegramLLMBot:
                 messages=messages,
                 active_model=active_model,
             )
+
+    @staticmethod
+    def _attach_images(messages: list[dict[str, Any]], images: list[str]) -> None:
+        """الصاق تصویرها (base64) به آخرین پیام کاربر به سبک اولاما (کلید images)."""
+        for message in reversed(messages):
+            if message.get("role") == "user":
+                message["images"] = list(images)
+                break
 
     async def handle_document(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """دریافت فایل متنی، استخراج متن و پاسخ دادن مدل دربارهٔ آن."""
@@ -822,6 +913,54 @@ class TelegramLLMBot:
             is_group,
         )
 
+    async def handle_photo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """دریافت عکس، دانلود باکیفیت‌ترین نسخه و تحلیل آن با مدل بینایی."""
+        message = update.message
+        photos = message.photo if message else None
+        if not photos:
+            return
+
+        chat = update.effective_chat
+        chat_id = chat.id
+        is_group = chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
+        bot_username = context.bot.username or ""
+
+        # در گروه مثل فایل‌ها فقط با منشن صریح یا ریپلای روی پیام ربات پردازش می‌شود
+        if is_group:
+            is_reply_to_bot, has_mention = self._group_addressing(update, bot_username)
+            if not (has_mention or is_reply_to_bot):
+                return
+
+        # آخرین عکس فهرست، بزرگ‌ترین و باکیفیت‌ترین نسخهٔ است
+        photo = photos[-1]
+        if photo.file_size and photo.file_size > MAX_IMAGE_BYTES:
+            await self._send_safe_message(update, "⚠️ حجم عکس بیش از ۱۰ مگابایت است.")
+            return
+
+        try:
+            telegram_file = await context.bot.get_file(photo.file_id)
+            raw = bytes(await telegram_file.download_as_bytearray())
+        except Exception as exc:
+            log.warning("دریافت عکس ناموفق بود: %s", exc)
+            await self._send_safe_message(update, "❌ دریافت عکس ناموفق بود؛ دوباره تلاش کنید.")
+            return
+
+        image_b64 = base64.b64encode(raw).decode("ascii")
+        question = (
+            message.caption or ""
+        ).strip() or "این عکس را با دقت ببین و توصیفش کن و هر نکتهٔ جالبی در آن دیدی بگو."
+
+        user = update.effective_user
+        await self._reply_to_text(
+            update,
+            context,
+            chat_id,
+            user.id if user else None,
+            question,
+            is_group,
+            images=[image_b64],
+        )
+
     # ---------------------------------------------------------------- پاسخ جریانی (Streaming)
 
     async def _typing_loop(
@@ -871,6 +1010,7 @@ class TelegramLLMBot:
                 update, bot, chat_id, placeholder, is_group, received, err_msg
             )
             self._reconcile_failed_turn(chat_id, received, turn_state["assistant_saved"])
+            await self._react(update, "❌")
 
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(self._typing_loop(context, chat_id, stop_typing))
@@ -879,6 +1019,9 @@ class TelegramLLMBot:
             loop = asyncio.get_running_loop()
             last_edit_at = 0.0
             last_preview = ""
+            # آمار تولید (شمار توکن/مدت زمان) برای نمایش سرعت در پایان پاسخ
+            stream_meta: dict[str, Any] = {}
+            started_at = loop.time()
 
             async for delta in stream_generate(
                 host=self.settings.ollama_host,
@@ -893,6 +1036,7 @@ class TelegramLLMBot:
                 api_key=self.settings.api_key,
                 api_base_url=self.settings.api_base_url,
                 api_model=self.settings.api_model,
+                meta=stream_meta,
             ):
                 received.append(delta)
                 if placeholder is None:
@@ -929,7 +1073,14 @@ class TelegramLLMBot:
             if not full_reply.strip():
                 full_reply = "پاسخی از مدل دریافت نشد. لطفاً دوباره تلاش کنید."
 
+            # امضای سرعت تولید: تعداد توکن بر ثانیه (از آمار خود موتور)
+            if self.settings.show_speed_stats:
+                tokens_per_sec = self._tokens_per_sec(stream_meta, loop.time() - started_at)
+                if tokens_per_sec > 0:
+                    full_reply += f"\n\n⚡ **حدود {tokens_per_sec:.1f} توکن بر ثانیه**"
+
             await self._finalize_reply(update, bot, chat_id, placeholder, is_group, full_reply)
+            await self._react(update, "✅")
 
         except OllamaConnectionError as exc:
             err_msg = (
@@ -1026,6 +1177,37 @@ class TelegramLLMBot:
             )
         else:
             await self._send_safe_message(update, err_msg)
+
+    async def _react(self, update: Update, emoji: str) -> None:
+        """واکنش احساسی به پیام کاربر (👀 شروع، ✅ پایان، ❌ خطا).
+
+        خطاها هرگز پردازش را متوقف نمی‌کنند؛ برخی گروه‌ها یا نسخه‌های قدیمی
+        Bot API ری‌اکشن را نمی‌پذیرند و بی‌صدا نادیده گرفته می‌شوند.
+        """
+        message = update.effective_message
+        if message is None:
+            return
+        try:
+            await update.get_bot().set_message_reaction(
+                chat_id=message.chat_id,
+                message_id=message.message_id,
+                reaction=[emoji],
+            )
+        except Exception:
+            log.debug("اعمال ری‌اکشن %s ممکن نبود (نادیده گرفته شد).", emoji)
+
+    @staticmethod
+    def _tokens_per_sec(stream_meta: dict[str, Any], elapsed: float) -> float:
+        """سرعت تولید توکن از آمار جریان؛ اگر آمار نبود از زمان سپری‌شده تخمین بزن."""
+        eval_count = stream_meta.get("eval_count")
+        if not isinstance(eval_count, int) or eval_count <= 0:
+            return 0.0
+        eval_duration = stream_meta.get("eval_duration")
+        if isinstance(eval_duration, int) and eval_duration > 0:
+            return eval_count / (eval_duration / 1_000_000_000)
+        if elapsed > 0:
+            return eval_count / elapsed
+        return 0.0
 
     def _reconcile_failed_turn(
         self, chat_id: int, received: list[str], assistant_saved: bool

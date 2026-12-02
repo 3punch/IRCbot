@@ -24,6 +24,10 @@ class ChatMessage:
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
+# سقف تعداد واقعیت‌های ماندگار هر گفتگو (جلوگیری از تورم پرامپت سیستم)
+MAX_FACTS_PER_SESSION = 20
+
+
 @dataclass
 class ChatSession:
     chat_id: int
@@ -31,6 +35,8 @@ class ChatSession:
     custom_system_prompt: str | None = None
     model_override: str | None = None
     messages: list[ChatMessage] = field(default_factory=list)
+    # واقعیت‌های ماندگاری که کاربر با /remember ذخیره کرده است
+    facts: list[str] = field(default_factory=list)
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
@@ -96,12 +102,19 @@ class MemoryManager:
                     )
                     for m in sess_data.get("messages", [])
                 ]
+                raw_facts = sess_data.get("facts") or []
+                facts = (
+                    [f for f in raw_facts if isinstance(f, str) and f.strip()]
+                    if isinstance(raw_facts, list)
+                    else []
+                )
                 self._sessions[chat_id] = ChatSession(
                     chat_id=chat_id,
                     persona_id=sess_data.get("persona_id", "general"),
                     custom_system_prompt=sess_data.get("custom_system_prompt"),
                     model_override=sess_data.get("model_override"),
                     messages=msgs,
+                    facts=facts,
                     created_at=sess_data.get("created_at", ""),
                     updated_at=sess_data.get("updated_at", ""),
                 )
@@ -145,6 +158,7 @@ class MemoryManager:
                     "persona_id": sess.persona_id,
                     "custom_system_prompt": sess.custom_system_prompt,
                     "model_override": sess.model_override,
+                    "facts": sess.facts,
                     "created_at": sess.created_at,
                     "updated_at": sess.updated_at,
                     "messages": [
@@ -235,6 +249,13 @@ class MemoryManager:
                 persona = get_persona(session.persona_id)
                 system_text = persona.system_prompt
 
+            if session.facts:
+                system_text += (
+                    "\n\nاطلاعات ماندگاری که کاربر دربارهٔ خود ذخیره کرده است؛ "
+                    "همیشه در پاسخ‌ها به آن‌ها احترام بگذار:\n"
+                    + "\n".join(f"- {fact}" for fact in session.facts)
+                )
+
             formatted: list[dict] = [{"role": "system", "content": system_text}]
 
             for msg in session.messages:
@@ -284,6 +305,48 @@ class MemoryManager:
             session.updated_at = datetime.now(timezone.utc).isoformat()
             self._save()
             return True
+
+    # ---------------------------------------------------------------- حافظهٔ ماندگار (/remember)
+
+    def add_fact(self, chat_id: int, fact: str) -> str:
+        """ذخیرهٔ یک واقعیت ماندگار؛ وضعیت: added | duplicate | full"""
+        fact = fact.strip()
+        with self._lock:
+            session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
+            if fact in session.facts:
+                return "duplicate"
+            if len(session.facts) >= MAX_FACTS_PER_SESSION:
+                return "full"
+            session.facts.append(fact)
+            session.updated_at = datetime.now(timezone.utc).isoformat()
+            self._save()
+            return "added"
+
+    def forget_fact(self, chat_id: int, key: str) -> str | None:
+        """حذف واقعیت با شمارهٔ (۱-based) یا تطبیق دقیق متن؛ متن حذف‌شده یا None."""
+        key = key.strip()
+        with self._lock:
+            session = self._sessions.get(chat_id)
+            if not session or not session.facts:
+                return None
+            target: str | None = None
+            if key.isdigit():
+                index = int(key)
+                if 1 <= index <= len(session.facts):
+                    target = session.facts[index - 1]
+            if target is None and key in session.facts:
+                target = key
+            if target is None:
+                return None
+            session.facts.remove(target)
+            session.updated_at = datetime.now(timezone.utc).isoformat()
+            self._save()
+            return target
+
+    def get_facts(self, chat_id: int) -> list[str]:
+        with self._lock:
+            session = self._sessions.get(chat_id)
+            return list(session.facts) if session else []
 
     def get_stats(self, chat_id: int) -> dict:
         """دریافت وضعیت و آمار گفتگوی فعلی کاربر."""

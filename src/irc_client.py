@@ -16,7 +16,7 @@ from src.config import Settings
 from src.formatter import tidy_markdown
 from src.jokes import pick_joke
 from src.llm import chat_generate
-from src.memory import MemoryManager
+from src.memory import MAX_FACTS_PER_SESSION, MemoryManager
 
 log = logging.getLogger("bot.irc")
 
@@ -73,6 +73,39 @@ class IRCClient:
         حافظه روی دیسک جواب نمی‌داد (با هر بار راه‌اندازی مجدد، تاریخچه گم می‌شد).
         """
         return zlib.crc32(nick.lower().encode("utf-8"))
+
+    def _handle_memory_command(self, query: str, chat_id: int) -> str | None:
+        """دستورهای حافظهٔ ماندگار (!remember/!memories/!forget)؛ پاسخ یا None."""
+        parts = query.split(None, 1)
+        command = parts[0].lower() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if command == "!remember":
+            if not rest:
+                return "استفاده: !remember متن — این نکته در همهٔ گفتگوهای آینده به یاد می‌ماند."
+            status = self.memory.add_fact(chat_id, rest)
+            if status == "duplicate":
+                return "این واقعیت قبلاً ذخیره شده است."
+            if status == "full":
+                return f"سقف {MAX_FACTS_PER_SESSION} واقعیت ماندگار پر است؛ با !forget قدیمی‌ها را پاک کنید."
+            return f"🧠 ذخیره شد: «{rest}»"
+
+        if command == "!memories":
+            facts = self.memory.get_facts(chat_id)
+            if not facts:
+                return "هنوز واقعیت ماندگاری ذخیره نشده است؛ با !remember متن اضافه کنید."
+            listing = " | ".join(f"{i}. {fact}" for i, fact in enumerate(facts, 1))
+            return f"حافظهٔ ماندگار: {listing}"
+
+        if command == "!forget":
+            if not rest:
+                return "استفاده: !forget شماره (از !memories) یا متن دقیق"
+            removed = self.memory.forget_fact(chat_id, rest)
+            if removed is None:
+                return "این مورد در حافظهٔ ماندگار پیدا نشد."
+            return f"🗑️ حذف شد: «{removed}»"
+
+        return None
 
     async def connect_and_run(self) -> None:
         """اتصال به سرور IRC و تلاش دوباره با backoff تا زمان توقف صریح."""
@@ -337,6 +370,12 @@ class IRCClient:
         if clean_query.lower() == "!joke":
             self._last_joke = pick_joke(self._last_joke)
             await self.send_privmsg(reply_target, f"{sender}: {self._last_joke}")
+            return
+
+        # حافظهٔ ماندگار (!remember !memories !forget): بدون فراخوانی مدل
+        memory_reply = self._handle_memory_command(clean_query, chat_id)
+        if memory_reply is not None:
+            await self.send_privmsg(reply_target, f"{sender}: {memory_reply}")
             return
 
         # ذکر بدون متن (مثلاً فقط «IRCAIBot:») نباید به مدل فرستاده شود

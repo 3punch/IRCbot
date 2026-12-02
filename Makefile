@@ -1,9 +1,10 @@
-.PHONY: help install run test lint format docker-up docker-down
+.PHONY: help install run web test lint format docker-up docker-down
 
 help:
 	@echo "دستورات موجود:"
 	@echo "  make install     نصب وابستگی‌ها"
 	@echo "  make run         اجرای ربات تلگرام"
+	@echo "  make web         اجرای داشبورد وب (چت مرورگری)"
 	@echo "  make test        اجرای تست‌های پروژه"
 	@echo "  make lint        بررسی کیفیت کد با ruff"
 	@echo "  make format      فرمت‌سازی خودکار کد"
@@ -15,6 +16,9 @@ install:
 
 run:
 	python bot.py
+
+web:
+	python web_bot.py
 
 test:
 	pytest tests/

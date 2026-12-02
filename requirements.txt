@@ -9,8 +9,12 @@ python-telegram-bot==21.4
 requests==2.32.3
 httpx==0.28.1
 
+# Web Dashboard (chat in the browser + session management)
+fastapi==0.165.0
+uvicorn==0.55.0
+
 # Configuration & Data Validation
-pydantic==2.8.2
+pydantic==2.14.4
 pydantic-settings==2.4.0
 python-dotenv==1.0.1
 

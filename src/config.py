@@ -94,6 +94,12 @@ class Settings(BaseSettings):
     # نام‌های مستعار مجاز در IRC، جداشده با کاما؛ خالی = ربات IRC برای همه باز است
     irc_allowed_nicks: str = Field(default="", alias="IRC_ALLOWED_NICKS")
 
+    # داشبورد وب (چت مرورگری + مدیریت نشست‌ها و حافظه)
+    web_host: str = Field(default="0.0.0.0", alias="WEB_HOST")
+    web_port: int = Field(default=8080, ge=1, le=65535, alias="WEB_PORT")
+    # توکن محافظ داشبورد؛ خالی = بدون احراز هویت (فقط استفادهٔ شخصی/محلی)
+    web_token: str = Field(default="", alias="WEB_TOKEN")
+
     @field_validator("ollama_host")
     @classmethod
     def strip_slash(cls, v: str) -> str:

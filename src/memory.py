@@ -368,3 +368,22 @@ class MemoryManager:
                 "model_override": session.model_override,
                 "has_custom_prompt": bool(session.custom_system_prompt),
             }
+
+    def list_sessions(self) -> list[dict]:
+        """خلاصهٔ همهٔ نشست‌ها برای نمایش در داشبورد وب (بدون افشای متن پیام‌ها)."""
+        with self._lock:
+            summaries = []
+            for chat_id, sess in self._sessions.items():
+                summaries.append(
+                    {
+                        "chat_id": chat_id,
+                        "persona_id": sess.persona_id,
+                        "model_override": sess.model_override,
+                        "turns": sum(1 for m in sess.messages if m.role == "user"),
+                        "messages_count": len(sess.messages),
+                        "facts": list(sess.facts),
+                        "updated_at": sess.updated_at,
+                    }
+                )
+            summaries.sort(key=lambda s: s.get("updated_at") or "", reverse=True)
+            return summaries

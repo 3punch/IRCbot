@@ -13,6 +13,7 @@ import zlib
 
 from src.access import DailyQuota, parse_nicks
 from src.config import Settings
+from src.formatter import tidy_markdown
 from src.jokes import pick_joke
 from src.llm import chat_generate
 from src.memory import MemoryManager
@@ -370,6 +371,8 @@ class IRCClient:
                 api_base_url=self.settings.api_base_url,
                 api_model=self.settings.api_model,
             )
+            # تمیزکاری Markdown زائد/خراب مدل پیش از نمایش و ذخیره
+            answer = tidy_markdown(answer)
             self.memory.add_assistant_message(chat_id, answer)
             await self.send_privmsg(reply_target, f"{sender}: {answer}")
         except Exception as exc:

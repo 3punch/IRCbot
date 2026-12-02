@@ -1,4 +1,4 @@
-from src.formatter import format_response_with_thinking, split_message
+from src.formatter import format_response_with_thinking, split_message, tidy_markdown
 
 
 def test_split_message_short():
@@ -98,3 +98,38 @@ def test_split_message_keeps_normal_fence_untouched():
     text = "```python\nprint(1)\n```"
     chunks = split_message(text, max_size=1000)
     assert chunks == [text]
+
+
+def test_tidy_removes_dangling_heading_markers():
+    # همان الگویی که کاربر دید: عنوان بی‌محتوا در پایان پاسخ
+    text = "من همیشه خوب هستم.\n\n\n##"
+    assert tidy_markdown(text) == "من همیشه خوب هستم."
+    assert tidy_markdown("پاسخ\n## \nادامه") == "پاسخ\nادامه"
+
+
+def test_tidy_collapses_blank_line_runs():
+    text = "خط اول\n\n\n  \n\nخط دوم"
+    assert tidy_markdown(text) == "خط اول\n\nخط دوم"
+
+
+def test_tidy_strips_trailing_whitespace_and_blank_tail():
+    text = "سلام   \nدنیا\t\n\n\n"
+    assert tidy_markdown(text) == "سلام\nدنیا"
+
+
+def test_tidy_never_touches_code_block_content():
+    code = "مقدمه\n\n\n```python\nx = 1\n   \n## این عنوان داخل کد است\n\n\ndef f():\n    pass\n```\nپس از کد\n\n\n##"
+    out = tidy_markdown(code)
+    assert "```python\nx = 1\n   \n## این عنوان داخل کد است\n\n\ndef f():\n    pass\n```" in out
+    # بیرون کد باید تمیز شده باشد
+    assert out.startswith("مقدمه\n\n```python")
+    assert out.endswith("پس از کد")
+
+
+def test_tidy_keeps_normal_markdown_untouched():
+    text = "# عنوان واقعی\n\n- مورد اول\n- مورد دوم\n\n```py\nprint(1)\n```\n\n## بخش دوم\n\nمتن پایانی."
+    assert tidy_markdown(text) == text
+
+
+def test_tidy_empty_and_none_safety():
+    assert tidy_markdown("") == ""

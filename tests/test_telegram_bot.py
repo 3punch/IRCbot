@@ -851,3 +851,32 @@ async def test_stream_placeholder_is_one_of_funny_variants(sample_settings, memo
 
     first_sent_text = mock_bot.send_message.call_args_list[0][1]["text"]
     assert first_sent_text in THINKING_PLACEHOLDERS
+
+
+@pytest.mark.asyncio
+async def test_messy_model_markdown_is_tidied_before_display_and_memory(
+    sample_settings, memory_manager
+):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = 707
+    update, mock_bot = _private_update(chat_id=chat_id, user_id=1, message_id=1, text="چطوری؟")
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def messy_stream(**kwargs):
+        yield "من همیشه خوب هستم، ممنون!\n\n\n  \n\nآیا سوالی دارید؟\n\n\n##"
+
+    placeholder = MagicMock()
+    placeholder.message_id = 3
+    mock_bot.send_message.return_value = placeholder
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: messy_stream()):
+        await bot.handle_text_message(update, context)
+
+    expected = "من همیشه خوب هستم، ممنون!\n\nآیا سوالی دارید؟"
+    edit_text = mock_bot.edit_message_text.call_args[1]["text"]
+    assert edit_text == expected
+    history = memory_manager.get_history(chat_id)
+    assert history[-1].content == expected

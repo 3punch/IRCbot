@@ -34,7 +34,12 @@ from telegram.ext import (
 
 from src.access import AccessPolicy, DailyQuota
 from src.config import Settings
-from src.formatter import MAX_CHUNK_SIZE, format_response_with_thinking, split_message
+from src.formatter import (
+    MAX_CHUNK_SIZE,
+    format_response_with_thinking,
+    split_message,
+    tidy_markdown,
+)
 from src.jokes import pick_joke
 from src.llm import (
     OllamaConnectionError,
@@ -905,6 +910,9 @@ class TelegramLLMBot:
                 await self._edit_message_safe(bot, chat_id, placeholder.message_id, preview)
 
             thinking, answer = extract_thinking("".join(received))
+            # Markdown خراب یا زائد مدل (عنوان ته‌مانده، خطوط سفیدِ اضافه) قبل از
+            # نمایش و ذخیره تمیز می‌شود تا پاسخ زیبا و یکدست بماند
+            answer = tidy_markdown(answer)
 
             # ثبت پاسخ دستیار در حافظه
             self.memory.add_assistant_message(chat_id, answer)
@@ -1000,7 +1008,7 @@ class TelegramLLMBot:
     ) -> None:
         """نمایش خطا؛ اگر بخشی از پاسخ تولید شده باشد، همان متن ناقص حفظ می‌شود."""
         err_msg = err_msg[:MAX_CHUNK_SIZE]  # پیام خطای بسیار طولانی نباید ویرایش را بشکند
-        partial = strip_thinking_partial("".join(received))
+        partial = tidy_markdown(strip_thinking_partial("".join(received)))
         if partial:
             await self._finalize_reply(
                 update,
@@ -1030,7 +1038,7 @@ class TelegramLLMBot:
         """
         if assistant_saved:
             return
-        partial = strip_thinking_partial("".join(received))
+        partial = tidy_markdown(strip_thinking_partial("".join(received)))
         if partial:
             self.memory.add_assistant_message(chat_id, partial)
         else:

@@ -549,3 +549,20 @@ async def test_irc_joke_command_is_instant_and_free(sample_settings, memory_mana
     assert replies[0] != replies[1]
     # هنوز سهمیهٔ کامل دارد (جوک‌ها رایگان‌اند)
     assert client.quota.remaining(IRCClient._chat_id_for("alice")) == 1
+
+
+@pytest.mark.asyncio
+async def test_irc_tidies_messy_model_markdown(sample_settings, memory_manager):
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    client.send_privmsg = AsyncMock()
+    nick = sample_settings.irc_nickname
+
+    with patch("src.irc_client.chat_generate", new_callable=AsyncMock) as mock_gen:
+        mock_gen.return_value = ("پاسخ تمیز\n\n\n##", None, {})
+        await client._handle_line(f":alice!user@host PRIVMSG #ai-chat :{nick} سلام")
+
+    reply = client.send_privmsg.call_args[0][1]
+    assert reply == "alice: پاسخ تمیز"
+    assert "##" not in reply
+    history = memory_manager.get_history(IRCClient._chat_id_for("alice"))
+    assert history[-1].content == "پاسخ تمیز"

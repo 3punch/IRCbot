@@ -35,3 +35,11 @@ def test_get_persona_valid():
 def test_get_persona_fallback_to_general():
     unknown = get_persona("unknown_persona_xyz")
     assert unknown.id == "general"
+
+
+def test_general_persona_enforces_format_proportionality():
+    # پاسخ‌های محاوره‌ای باید بدون عنوان و طبقه‌بندی اضافی باشند
+    prompt = get_persona("general").system_prompt
+    assert "عناوین" in prompt
+    assert "محاوره‌ای" in prompt
+    assert "بدون عنوان" in prompt

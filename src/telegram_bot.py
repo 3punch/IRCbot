@@ -803,7 +803,7 @@ class TelegramLLMBot:
             err_msg = (
                 "⏳ **مهلت پاسخگویی مدل به پایان رسید**\n\n"
                 f"{exc}\n\n"
-                "💡 پیشنهاد می‌شود از مدل سبک‌تر `huihui_ai/qwen3-abliterated:8b` استفاده کنید یا مهلت را در تنظیمات افزایش دهید."
+                "💡 پیشنهاد می‌شود از مدل سبک‌تر `huihui_ai/qwen3.5-abliterated:9b` استفاده کنید یا مهلت را در تنظیمات افزایش دهید."
             )
             await fail(err_msg)
 

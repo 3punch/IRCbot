@@ -12,7 +12,7 @@ def test_default_settings(monkeypatch):
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     settings = Settings(_env_file=None)
     assert settings.ollama_host == "http://127.0.0.1:11434"
-    assert settings.model_name == "huihui_ai/qwen3-abliterated:14b"
+    assert settings.model_name == "hf.co/igorls/gemma-4-12B-it-heretic-GGUF:Q4_K_M"
     assert settings.temperature == 0.4
     assert settings.max_tokens == 2048
     assert settings.num_ctx == 8192

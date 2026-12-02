@@ -523,9 +523,12 @@ async def test_cmd_export_sends_markdown_file(sample_settings, memory_manager):
 
     kwargs = mock_bot.send_document.call_args[1]
     assert kwargs["filename"] == "chat-77.md"
-    payload = kwargs["document"].getvalue().decode("utf-8")
-    assert "سلام" in payload
-    assert "درود" in payload
+    # bytes ارسال می‌شود تا تلاش دوباره پس از محدودیت نرخ، استریم مصرف‌شده نفرستد
+    payload = kwargs["document"]
+    assert isinstance(payload, bytes)
+    text = payload.decode("utf-8")
+    assert "سلام" in text
+    assert "درود" in text
 
 
 @pytest.mark.asyncio
@@ -539,3 +542,62 @@ async def test_cmd_undo_removes_last_turn(sample_settings, memory_manager):
 
     assert memory_manager.get_stats(88)["messages_count"] == 0
     assert "حذف شد" in mock_bot.send_message.call_args[1]["text"]
+
+
+def test_decode_document_handles_boms_and_invalid_bytes():
+    from src.telegram_bot import _decode_document
+
+    assert _decode_document("سلام".encode("utf-16")) == "سلام"
+    assert _decode_document("سلام".encode("utf-8-sig")) == "سلام"
+    # بایت نامعتبر نباید کل فایل را دور بریزد
+    assert _decode_document(b"\xffhello") == "\ufffdhello"
+
+
+@pytest.mark.asyncio
+async def test_model_buttons_use_index_for_long_names(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    long_name = "hf.co/igorls/gemma-4-12B-it-heretic-GGUF:Q4_K_M-extra-long-suffix"
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"owner_user_ids": "1"}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=1234, user_id=1, message_id=1, text="/model")
+
+    with patch("src.telegram_bot.get_available_models", new=AsyncMock(return_value=[long_name])):
+        await bot.cmd_model(update, MagicMock())
+
+    markup = mock_bot.send_message.call_args[1]["reply_markup"]
+    buttons = [button for row in markup.inline_keyboard for button in row]
+    # callback_data تلگرام سقف ۶۴ بایت دارد؛ نام بلند مدل نباید آن را بشکند
+    assert all(len(button.callback_data.encode()) <= 64 for button in buttons)
+    target = next(b for b in buttons if b.callback_data.startswith("set_model:"))
+    assert target.callback_data == "set_model:0"
+
+    query = AsyncMock()
+    query.data = "set_model:0"
+    query.get_bot = MagicMock(return_value=mock_bot)
+    update.callback_query = query
+
+    await bot.handle_callback(update, MagicMock())
+
+    assert memory_manager.get_model(1234, "default") == long_name
+
+
+@pytest.mark.asyncio
+async def test_model_callback_with_stale_index_is_rejected(sample_settings, memory_manager):
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"owner_user_ids": "1"}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=1234, user_id=1, message_id=1, text="")
+    query = AsyncMock()
+    query.data = "set_model:5"
+    query.get_bot = MagicMock(return_value=mock_bot)
+    update.callback_query = query
+
+    await bot.handle_callback(update, MagicMock())
+
+    assert memory_manager.get_model(1234, "default") == "default"
+    mock_bot.edit_message_text.assert_not_called()
+    query.answer.assert_awaited_once()

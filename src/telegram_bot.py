@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import logging
 import re
 from datetime import timedelta
@@ -92,7 +91,12 @@ MAX_DOCUMENT_BYTES = 5 * 1024 * 1024
 
 
 def _decode_document(raw: bytes) -> str:
-    """رمزگشایی فایل متنی؛ UTF-8 و در صورت خطا نسخهٔ جایگزینی‌شده."""
+    """رمزگشایی فایل متنی؛ BOM یونیکد، UTF-8 و در نهایت جایگزینی بایت‌های نامعتبر."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
     try:
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -119,6 +123,8 @@ class TelegramLLMBot:
         self.app: Application | None = None
         # هر چت قفل خودش را دارد تا پیام‌های هم‌زمان چند فراخوانی موازی مدل نسازند
         self._chat_locks: dict[int, asyncio.Lock] = {}
+        # گزینه‌های فعلی /model برای هر چت؛ callback_data تلگرام محدود به ۶۴ بایت است
+        self._model_choices: dict[int, list[str]] = {}
         # allowlist کاربران/چت‌ها، مالک ربات و سهمیهٔ روزانهٔ هر کاربر
         self.access = AccessPolicy.from_settings(settings)
         self.quota = DailyQuota(limit=settings.daily_message_limit)
@@ -334,9 +340,19 @@ class TelegramLLMBot:
 
         buttons = []
         if available_models:
-            for m in available_models:
-                mark = " ✅" if m == current_model else ""
-                buttons.append([InlineKeyboardButton(f"{m}{mark}", callback_data=f"set_model:{m}")])
+            # نام مدل‌های جدید (مثل hf.co/...) از سقف ۶۴ بایتی callback_data بیشتر می‌شود،
+            # بنابراین فقط شمارهٔ گزینه در دکمه ذخیره و فهرست در حافظه نگه داشته می‌شود
+            choices = list(available_models)
+            self._model_choices[chat_id] = choices
+            for index, model_name in enumerate(choices):
+                mark = " ✅" if model_name == current_model else ""
+                buttons.append(
+                    [
+                        InlineKeyboardButton(
+                            f"{model_name}{mark}", callback_data=f"set_model:{index}"
+                        )
+                    ]
+                )
         else:
             buttons.append(
                 [InlineKeyboardButton("⚠️ مدلی در اولاما یافت نشد", callback_data="none")]
@@ -441,7 +457,8 @@ class TelegramLLMBot:
             await self._call_with_retry(
                 update.get_bot().send_document,
                 chat_id=chat_id,
-                document=io.BytesIO(payload),
+                # bytes (نه استریم): اگر تلگرام محدودیت نرخ بدهد، تلاش دوباره باید از اول بخواند
+                document=payload,
                 filename=f"chat-{chat_id}.md",
                 caption=f"📄 تاریخچه گفتگو ({len(history)} پیام)",
             )
@@ -452,7 +469,9 @@ class TelegramLLMBot:
     async def cmd_undo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """حذف آخرین نوبت گفتگو (پیام کاربر و پاسخ دستیار)."""
         chat_id = update.effective_chat.id
-        removed = self.memory.remove_last_turn(chat_id)
+        # همان قفل چت: حذف وسط یک پاسخ در حال تولید نباید ترتیب تاریخچه را خراب کند
+        async with self._lock_for(chat_id):
+            removed = self.memory.remove_last_turn(chat_id)
         if not removed:
             await self._send_safe_message(update, "🤷 چیزی برای حذف کردن وجود ندارد.")
             return
@@ -469,13 +488,30 @@ class TelegramLLMBot:
 
         data = query.data or ""
         chat_id = update.effective_chat.id
+        user = update.effective_user
+        is_owner = self.access.is_owner(user.id if user else None)
+        target_model: str | None = None
 
-        # تغییر مدل از دکمه‌های شیشه‌ای هم فقط برای مالک مجاز است
-        if data.startswith("set_model:") or data == "reset_model_default":
-            user = update.effective_user
-            if not self.access.is_owner(user.id if user else None):
+        # تغییر مدل از دکمه‌های شیشه‌ای هم فقط برای مالک مجاز است. اعتبارسنجی پیش از
+        # answer انجام می‌شود تا به هر کلیک فقط یک پاسخ (با متن هشدار درست) برود
+        if data.startswith("set_model:"):
+            if not is_owner:
                 await query.answer(OWNER_ONLY_MESSAGE, show_alert=True)
                 return
+            try:
+                index = int(data.split(":", 1)[1])
+            except ValueError:
+                index = -1
+            choices = self._model_choices.get(chat_id, [])
+            if not 0 <= index < len(choices):
+                await query.answer(
+                    "فهرست مدل‌ها منقضی شده است؛ دوباره /model را بزنید.", show_alert=True
+                )
+                return
+            target_model = choices[index]
+        elif data == "reset_model_default" and not is_owner:
+            await query.answer(OWNER_ONLY_MESSAGE, show_alert=True)
+            return
 
         await query.answer()
 
@@ -500,8 +536,7 @@ class TelegramLLMBot:
                 query,
                 f"✅ **شخصیت با موفقیت تغییر کرد:**\n\n{p.icon} **{p.name}**\n_{p.description}_",
             )
-        elif data.startswith("set_model:"):
-            target_model = data.split(":", 1)[1]
+        elif data.startswith("set_model:") and target_model is not None:
             self.memory.set_model(chat_id, target_model)
             await self._edit_callback_safe(
                 query, f"✅ **مدل زبانی این گفتگو تغییر کرد به:**\n`{target_model}`"

@@ -1390,3 +1390,241 @@ async def test_auto_summarize_can_be_disabled(sample_settings, memory_manager):
         await bot.handle_text_message(update, context)
 
     mock_sum.assert_not_awaited()
+
+
+# ------------------------------------------------- پایدارسازی جریان پاسخ و تحویل پیام
+
+
+def _group_update_mock(chat_id: int, message_id: int, text: str):
+    """ایجاد آپدیت گروهی با منشن ربات (شبیه‌سازی پیام «@testbot سلام»)."""
+    from telegram import constants
+
+    update = MagicMock()
+    update.effective_chat.id = chat_id
+    update.effective_chat.type = constants.ChatType.SUPERGROUP
+    update.message.message_id = message_id
+    update.message.text = text
+    update.message.reply_to_message = None
+    update.message.entities = []
+    mock_bot = AsyncMock()
+    mock_bot.id = 9999
+    mock_bot.username = "testbot"
+    update.get_bot.return_value = mock_bot
+    context = MagicMock()
+    context.bot = mock_bot
+    return update, context, mock_bot
+
+
+@pytest.mark.asyncio
+async def test_stream_stall_timeout_aborts_and_releases_chat(sample_settings, memory_manager):
+    """اگر مدل میانی استریم از پاسخ محروم شود، چت روی «در حال فکر کردن» گیر نمی‌کند:
+    جریان با خطا متوقف می‌شود، پاسخ ناقص+خطا تحویل می‌رسد و قفل چت آزاد می‌ماند."""
+    import asyncio
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"stream_stall_timeout": 0.2}),
+        memory=memory_manager,
+    )
+    chat_id = -100777
+    update, context, mock_bot = _group_update_mock(chat_id, 42, "@testbot سلام")
+
+    async def stalled_stream(**kwargs):
+        yield "بخشی از پاسخ"
+        await asyncio.sleep(3600)  # مدل هرگز تکهٔ بعدی را تحویل نمی‌دهد
+
+    placeholder = MagicMock()
+    placeholder.message_id = 77
+    mock_bot.send_message.return_value = placeholder
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: stalled_stream()):
+        # اگر watchdog کار نکند، این wait_for تایم‌اوت می‌شود و تست شکست می‌خورد
+        await asyncio.wait_for(bot.handle_text_message(update, context), timeout=10)
+
+    # تایپینگ واقعاً نشان داده شد و با پایان پردازش متوقف گردید
+    assert mock_bot.send_chat_action.await_count >= 1
+    # خطای مهلت، همراه با پاسخ ناقصِ حفظ‌شده، روی پیام پیش‌نمایش نشست
+    edit_texts = [c[1]["text"] for c in mock_bot.edit_message_text.call_args_list]
+    assert any("پاسخ ناقص ماند" in t and "متوقف شد" in t for t in edit_texts)
+
+    # قفل چت آزاد است: پیام دوم همان چت بدون گیرکردن پردازش می‌شود
+    update2, context2, mock_bot2 = _group_update_mock(chat_id, 43, "@testbot باز هم سلام")
+
+    async def ok_stream(**kwargs):
+        yield "پاسخ دوم"
+
+    placeholder2 = MagicMock()
+    placeholder2.message_id = 88
+    mock_bot2.send_message.return_value = placeholder2
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: ok_stream()):
+        await asyncio.wait_for(bot.handle_text_message(update2, context2), timeout=10)
+    edit_texts2 = [c[1]["text"] for c in mock_bot2.edit_message_text.call_args_list]
+    assert any("پاسخ دوم" in t for t in edit_texts2)
+
+
+@pytest.mark.asyncio
+async def test_stream_total_timeout_aborts_crawling_stream(sample_settings, memory_manager):
+    """جریانِ بسیار کند که مدام تکهٔ کوچک می‌فرستد هم باید سرانجام متوقف شود
+    (سقف کل زمان)، تا تایپینگ بی‌پایان نشود."""
+    import asyncio
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(
+            update={"stream_stall_timeout": 30, "stream_total_timeout": 0.3}
+        ),
+        memory=memory_manager,
+    )
+    chat_id = -100888
+    update, context, mock_bot = _group_update_mock(chat_id, 42, "@testbot سلام")
+
+    async def crawling_stream(**kwargs):
+        while True:
+            yield "تکه "
+            await asyncio.sleep(0.05)
+
+    placeholder = MagicMock()
+    placeholder.message_id = 77
+    mock_bot.send_message.return_value = placeholder
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: crawling_stream()):
+        await asyncio.wait_for(bot.handle_text_message(update, context), timeout=10)
+
+    edit_texts = [c[1]["text"] for c in mock_bot.edit_message_text.call_args_list]
+    assert any("متوقف شد" in t for t in edit_texts)
+
+
+@pytest.mark.asyncio
+async def test_final_edit_failure_falls_back_to_new_message(sample_settings, memory_manager):
+    """اگر ویرایش پیام پیش‌نمایش شکست بخورد (مثلاً ربات از چت بیرون رفته)،
+    متن نهایی به‌صورت پیام جدید ارسال می‌شود؛ کاربر هرگز بی‌پاسخ نمی‌ماند."""
+    import asyncio
+    from unittest.mock import patch
+
+    from telegram.error import BadRequest
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = -100999
+    update, context, mock_bot = _group_update_mock(chat_id, 42, "@testbot سلام")
+
+    async def ok_stream(**kwargs):
+        yield "پاسخ نهایی"
+
+    placeholder = MagicMock()
+    placeholder.message_id = 77
+    mock_bot.send_message.return_value = placeholder
+    # هر ویرایشی (پیش‌نمایش و نهایی) با خطای غیر‌از‌نور‌خورده شکست می‌خورد
+    mock_bot.edit_message_text.side_effect = BadRequest("Forbidden: bot was blocked")
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: ok_stream()):
+        await asyncio.wait_for(bot.handle_text_message(update, context), timeout=10)
+
+    # یک پیام پیش‌نمایش + یک پیام جدیدِ حاوی پاسخ نهایی
+    assert mock_bot.send_message.call_count == 2
+    sent_texts = [c[1]["text"] for c in mock_bot.send_message.call_args_list]
+    assert any("پاسخ نهایی" in t for t in sent_texts)
+
+
+@pytest.mark.asyncio
+async def test_error_edit_failure_sends_error_as_new_message(sample_settings, memory_manager):
+    """در مسیر خطا هم اگر ویرایش شکست بخورد، متن خطا با پیام جدید می‌رسد."""
+    import asyncio
+    from unittest.mock import patch
+
+    from telegram.error import BadRequest
+
+    from src.llm import OllamaConnectionError
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = -100111
+    update, context, mock_bot = _group_update_mock(chat_id, 42, "@testbot سلام")
+
+    async def broken_stream(**kwargs):
+        yield "تکه‌ای از پاسخ"
+        raise OllamaConnectionError("اتصال برقرار نشد")
+
+    placeholder = MagicMock()
+    placeholder.message_id = 77
+    mock_bot.send_message.return_value = placeholder
+    mock_bot.edit_message_text.side_effect = BadRequest("Forbidden: bot was blocked")
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: broken_stream()):
+        await asyncio.wait_for(bot.handle_text_message(update, context), timeout=10)
+
+    sent_texts = [c[1]["text"] for c in mock_bot.send_message.call_args_list]
+    # پیش‌نمایش + پیام جایگزینِ حاوی پاسخ ناقص و توضیح خطا
+    assert any("پاسخ ناقص ماند" in t for t in sent_texts)
+
+
+@pytest.mark.asyncio
+async def test_edit_message_safe_reports_delivery(sample_settings, memory_manager):
+    """قرارداد _edit_message_safe: True یعنی متن قطعاً نمایش داده شده است."""
+    from telegram.error import BadRequest
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    mock_bot = AsyncMock()
+
+    # ویرایش موفق → True
+    assert await bot._edit_message_safe(mock_bot, 1, 2, "متن") is True
+
+    # «تغییر نکرده» یعنی متن قبلاً همان است → تحویل شده → True
+    mock_bot.edit_message_text.side_effect = BadRequest("Message is not modified")
+    assert await bot._edit_message_safe(mock_bot, 1, 2, "متن") is True
+
+    # شکست واقعی (حتی بعد از تلاش ساده) → False تا فراخوان پیام جدید بفرستد
+    mock_bot.edit_message_text.side_effect = BadRequest("Forbidden: bot was blocked")
+    assert await bot._edit_message_safe(mock_bot, 1, 2, "متن") is False
+
+
+@pytest.mark.asyncio
+async def test_call_with_retry_does_not_retry_bad_request(sample_settings, memory_manager):
+    """خطای دائمی API نباید تلاش مجدد بشود؛ فقط قطعی موقت شبکه/تایم‌اوت.
+
+    نکتهٔ حیاتی: در PTB کلاس BadRequest زیرکلاس NetworkError است؛ اگر
+    _call_with_retry آن را «موقت» تلقی کند، هر پیام ناموفق ۳ بار با تأخیر
+    تکرار می‌شود و تحویل پاسخ در گروه‌ها عقب می‌افتد یا گم می‌شود.
+    """
+    from unittest.mock import patch
+
+    from telegram.error import BadRequest, TimedOut
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+
+    # BadRequest → یک بار فراخوانی و پایان (بدون تلاش مجدد)
+    mock_method = AsyncMock(side_effect=BadRequest("Bad Request: reply message not found"))
+    with pytest.raises(BadRequest):
+        await bot._call_with_retry(mock_method, chat_id=1)
+    assert mock_method.call_count == 1
+
+    # TimedOut (قطعی موقت) → به اندازهٔ MAX_SEND_ATTEMPTS بار تلاش، بدون خواب واقعی
+    mock_method2 = AsyncMock(side_effect=TimedOut("timed out"))
+    with patch("asyncio.sleep", new=AsyncMock()) as mock_sleep:
+        with pytest.raises(TimedOut):
+            await bot._call_with_retry(mock_method2, chat_id=1)
+    assert mock_method2.call_count == 3
+    assert mock_sleep.await_count == 2  # فقط دو بار صبر بین تلاش‌ها
+
+
+@pytest.mark.asyncio
+async def test_send_safe_message_drops_dead_reply_target(sample_settings, memory_manager):
+    """اگر پیام مرجع حذف شده باشد (خطای reply)، ارسال ساده بدون ریپلای
+    انجام می‌شود تا پاسخ در گروه گم نشود."""
+    from telegram.error import BadRequest
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update = MagicMock()
+    update.effective_chat.id = -100222
+    mock_bot = AsyncMock()
+    update.get_bot.return_value = mock_bot
+    # تلاش Markdown با خطای «پیام مرجع یافت نشد» شکست می‌خورد…
+    mock_bot.send_message.side_effect = [
+        BadRequest("Bad Request: reply message not found"),
+        MagicMock(),  # …و ارسال ساده بدون ریپلای موفق می‌شود
+    ]
+
+    await bot._send_safe_message(update, "پاسخ", reply_to_message_id=55)
+
+    assert mock_bot.send_message.call_count == 2
+    second_kwargs = mock_bot.send_message.call_args_list[1][1]
+    assert second_kwargs["reply_to_message_id"] is None
+    assert second_kwargs["parse_mode"] is None

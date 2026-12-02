@@ -18,7 +18,7 @@ from telegram import (
     constants,
 )
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -148,7 +148,7 @@ class TelegramLLMBot:
         return lock
 
     async def _call_with_retry(self, method: Any, **kwargs: Any) -> Any:
-        """فراخوانی متد Bot با صبر و تلاش دوباره در صورت محدودیت نرخ تلگرام."""
+        """فراخوانی متد Bot با صبر و تلاش دوباره در محدودیت نرخ یا خطای موقت شبکه."""
         for attempt in range(1, self.MAX_SEND_ATTEMPTS + 1):
             try:
                 return await method(**kwargs)
@@ -161,6 +161,17 @@ class TelegramLLMBot:
                     wait,
                     attempt,
                     self.MAX_SEND_ATTEMPTS - 1,
+                )
+                await asyncio.sleep(wait)
+            except (TimedOut, NetworkError) as exc:
+                # قطعی موقت شبکه/تایم‌اوت نباید پیام را از دست بدهد
+                if attempt == self.MAX_SEND_ATTEMPTS:
+                    raise
+                wait = float(attempt)
+                log.warning(
+                    "ارتباط موقت با تلگرام گسسته شد (%s)؛ %.1f ثانیه صبر و تلاش دوباره.",
+                    type(exc).__name__,
+                    wait,
                 )
                 await asyncio.sleep(wait)
 
@@ -224,6 +235,7 @@ class TelegramLLMBot:
         app.add_handler(CommandHandler(["history", "stats"], self.cmd_history))
         app.add_handler(CommandHandler("export", self.cmd_export))
         app.add_handler(CommandHandler("undo", self.cmd_undo))
+        app.add_handler(CommandHandler("id", self.cmd_id))
 
         # ثبت رویداد دکمه‌های شیشه‌ای
         app.add_handler(CallbackQueryHandler(self.handle_callback))
@@ -311,6 +323,7 @@ class TelegramLLMBot:
             "• `/history` : مشاهده تعداد پیام‌ها و آمار گفتگوی فعلی\n"
             "• `/export` : دریافت تاریخچه گفتگو به صورت فایل Markdown\n"
             "• `/undo` : حذف آخرین نوبت گفتگو (پرسش و پاسخ اخیر)\n"
+            "• `/id` : نمایش شناسهٔ عددی چت و کاربر (برای تنظیم فهرست دسترسی)\n"
             "• `/help` : نمایش همین راهنما\n\n"
             "📎 یک فایل متنی (txt، md، py، json، csv و…) هم می‌توانید بفرستید تا \n"
             "دربارهٔ محتوایش پاسخ بدهم.\n\n"
@@ -479,6 +492,32 @@ class TelegramLLMBot:
             update, f"↩️ آخرین نوبت گفتگو حذف شد ({removed} پیام). حالا می‌توانید پرسش را اصلاح کنید."
         )
 
+    async def cmd_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """نمایش شناسه‌های عددی چت و کاربر برای پیکربندی allowlist."""
+        chat = update.effective_chat
+        if chat is None:
+            return
+        user = update.effective_user
+
+        lines = [
+            "🆔 **شناسه‌های این گفتگو** (برای تنظیم `ALLOWED_USER_IDS` و `ALLOWED_CHAT_IDS`):",
+            "",
+            f"• شناسهٔ چت: `{chat.id}`",
+        ]
+        if user is not None:
+            username = f"@{user.username}" if user.username else "—"
+            if self.access.is_owner(user.id):
+                status = "✅ دسترسی دارد (مالک ربات 👑)"
+            elif self.access.is_allowed(user.id, chat.id):
+                status = "✅ دسترسی دارد"
+            else:
+                status = "⛔ دسترسی ندارد"
+            lines.append(f"• شناسهٔ کاربر: `{user.id}`")
+            lines.append(f"• نام کاربری: {username}")
+            lines.append(f"• وضعیت دسترسی شما: {status}")
+
+        await self._send_safe_message(update, "\n".join(lines))
+
     # ---------------------------------------------------------------- دکمه‌های شیشه‌ای
 
     async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -573,10 +612,14 @@ class TelegramLLMBot:
             if not (has_mention or is_reply_to_bot):
                 return
 
-            # پاک‌سازی تگ ربات از متن سوال کاربر
-            user_text = re.sub(
-                rf"@{re.escape(bot_username)}\b", "", raw_text, flags=re.IGNORECASE
-            ).strip()
+            # پاک‌سازی تگ ربات از متن سوال کاربر (هرگز وقتی نام کاربری ربات خالی است؛
+            # در غیر این صورت الگو «@\b» می‌شود و @ تمام منشن‌های متن را از بین می‌برد)
+            if bot_username:
+                user_text = re.sub(
+                    rf"@{re.escape(bot_username)}\b", "", raw_text, flags=re.IGNORECASE
+                ).strip()
+            else:
+                user_text = raw_text
             if not user_text:
                 if is_reply_to_bot:
                     user_text = "در مورد پیام بالا نظرت چیه؟"
@@ -668,10 +711,11 @@ class TelegramLLMBot:
         is_group = chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
         bot_username = context.bot.username or ""
 
-        # در گروه فقط با منشن صریح پردازش می‌شود تا ربات به هر فایلی پاسخ ندهد
+        # در گروه فقط با منشن صریح یا ریپلای روی پیام ربات پردازش می‌شود
+        # تا ربات به هر فایلی که در گروه ارسال می‌شود پاسخ ندهد
         if is_group:
-            _, has_mention = self._group_addressing(update, bot_username)
-            if not has_mention:
+            is_reply_to_bot, has_mention = self._group_addressing(update, bot_username)
+            if not (has_mention or is_reply_to_bot):
                 return
 
         name = document.file_name or "document.txt"
@@ -758,10 +802,15 @@ class TelegramLLMBot:
             log.warning("ارسال پیام پیش‌نمایش استریم ناموفق بود: %s", exc)
             placeholder = None
 
+        # آیا پاسخ دستیار (کامل یا ناقص) در حافظه ثبت شده است؟ تا در صورت خطا،
+        # ثبت تکراری یا واگرد اشتباه روی تاریخچه انجام نشود
+        turn_state = {"assistant_saved": False}
+
         async def fail(err_msg: str) -> None:
             await self._handle_stream_error(
                 update, bot, chat_id, placeholder, is_group, received, err_msg
             )
+            self._reconcile_failed_turn(chat_id, received, turn_state["assistant_saved"])
 
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(self._typing_loop(context, chat_id, stop_typing))
@@ -804,6 +853,7 @@ class TelegramLLMBot:
 
             # ثبت پاسخ دستیار در حافظه
             self.memory.add_assistant_message(chat_id, answer)
+            turn_state["assistant_saved"] = True
 
             # قالب‌بندی نهایی
             full_reply = format_response_with_thinking(
@@ -913,6 +963,23 @@ class TelegramLLMBot:
             )
         else:
             await self._send_safe_message(update, err_msg)
+
+    def _reconcile_failed_turn(
+        self, chat_id: int, received: list[str], assistant_saved: bool
+    ) -> None:
+        """هم‌سو کردن حافظه با آنچه کاربر واقعاً دید، پس از خطای مدل.
+
+        اگر بخشی از پاسخ تولید و نمایش داده شده باشد، همان به عنوان پیام دستیار
+        ثبت می‌شود تا زمینهٔ گفتگو ادامه پیدا کند؛ در غیر این صورت پرسشِ بی‌پاسخ
+        از تاریخچه حذف می‌شود تا نوبت بعدی با پیام معلقِ بدون پاسخ ارسال نشود.
+        """
+        if assistant_saved:
+            return
+        partial = strip_thinking_partial("".join(received))
+        if partial:
+            self.memory.add_assistant_message(chat_id, partial)
+        else:
+            self.memory.pop_last_user_message(chat_id)
 
     # ---------------------------------------------------------------- ابزارهای کمکی ارسال پیام
 

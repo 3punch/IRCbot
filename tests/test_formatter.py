@@ -81,3 +81,20 @@ def test_split_message_never_exceeds_limit():
         chunks = split_message(text, max_size=max_size)
         assert all(len(chunk) <= max_size for chunk in chunks), max_size
         assert all(chunk.count("```") % 2 == 0 for chunk in chunks), max_size
+
+
+def test_split_message_bounds_huge_fence_language_tag():
+    # یک برچسب زبان غیرعادیِ بلند قبلاً باعث می‌شد بخش‌ها از سقف عبور کنند
+    # و پیام نهایی در تلگرام (سقف ۴۰۹۶) بی‌صدا حذف شود
+    text = "```" + "x" * 500 + "\nprint('سلام')\n```\nپایان متن"
+    chunks = split_message(text, max_size=100)
+    assert chunks, "خروجی نباید خالی باشد"
+    assert all(len(chunk) <= 100 for chunk in chunks)
+    assert all(chunk.count("```") % 2 == 0 for chunk in chunks)
+
+
+def test_split_message_keeps_normal_fence_untouched():
+    # برچسب‌های متعارف نباید تغییر کنند
+    text = "```python\nprint(1)\n```"
+    chunks = split_message(text, max_size=1000)
+    assert chunks == [text]

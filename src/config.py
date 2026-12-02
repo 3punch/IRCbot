@@ -46,6 +46,9 @@ class Settings(BaseSettings):
 
     # حافظه گفتگو
     max_history_turns: int = Field(default=15, ge=1, le=100, alias="MAX_HISTORY_TURNS")
+    # سقف تعداد نشست‌هایی که روی دیسک نگه داشته می‌شوند؛ مازاد بر آن،
+    # نشست‌های کم‌کارآمدترین حذف می‌شوند تا فایل حافظه بی‌حد رشد نکند (۰ = بدون سقف)
+    max_saved_sessions: int = Field(default=5000, ge=0, alias="MAX_SAVED_SESSIONS")
 
     # حداکثر کاراکتر استخراج‌شده از فایل متنی که به مدل فرستاده می‌شود
     max_file_chars: int = Field(default=6000, ge=500, le=40000, alias="MAX_FILE_CHARS")
@@ -72,7 +75,7 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
     # مدت زمان اجرای ربات به دقیقه (صفر = بدون محدودیت، برای اجرای ۲۴ ساعته روی GitHub Actions)
-    run_duration_minutes: float = Field(default=0.0, alias="RUN_DURATION_MINUTES")
+    run_duration_minutes: float = Field(default=0.0, ge=0.0, alias="RUN_DURATION_MINUTES")
 
     # تنظیمات کلاینت IRC
     irc_enabled: bool = Field(default=False, alias="IRC_ENABLED")
@@ -82,6 +85,8 @@ class Settings(BaseSettings):
     irc_nickname: str = Field(default="IRCAIBot", alias="IRC_NICKNAME")
     # استفاده از TLS برای اتصال IRC (برای Libera.Chat معمولاً پورت 6697)
     irc_use_tls: bool = Field(default=False, alias="IRC_USE_TLS")
+    # نام‌های مستعار مجاز در IRC، جداشده با کاما؛ خالی = ربات IRC برای همه باز است
+    irc_allowed_nicks: str = Field(default="", alias="IRC_ALLOWED_NICKS")
 
     @field_validator("ollama_host")
     @classmethod

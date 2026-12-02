@@ -132,3 +132,51 @@ def test_remove_last_turn_drops_user_and_assistant(memory_manager):
     assert memory_manager.get_stats(1)["messages_count"] == 0
     # روی حافظه خالی نباید خطا بدهد
     assert memory_manager.remove_last_turn(1) == 0
+
+
+def test_pop_last_user_message_removes_only_dangling_user(memory_manager):
+    memory_manager.add_user_message(1, "پرسش بی‌پاسخ")
+    assert memory_manager.pop_last_user_message(1) is True
+    assert memory_manager.get_stats(1)["messages_count"] == 0
+    # پیام دوم باید حذف نشود؛ آخرین پیام کاربر نیست
+    memory_manager.add_user_message(1, "پرسش")
+    memory_manager.add_assistant_message(1, "پاسخ")
+    assert memory_manager.pop_last_user_message(1) is False
+    assert memory_manager.get_stats(1)["messages_count"] == 2
+    # روی چت ناشناخته هم نباید خطا بدهد
+    assert memory_manager.pop_last_user_message(999) is False
+
+
+def test_sessions_beyond_max_saved_are_evicted(temp_state_dir):
+    import json
+
+    # ابتدا بدون سقف، سپس با فعال‌کردن سقف و زمان‌های متمایز برای قطعیت تست
+    manager = MemoryManager(state_dir=temp_state_dir, max_turns=5, max_saved_sessions=0)
+    for i in range(6):
+        manager.add_user_message(1000 + i, f"پیام {i}")
+        manager._sessions[1000 + i].updated_at = f"2026-01-{10 + i:02d}T00:00:00+00:00"
+
+    manager.max_saved_sessions = 3
+    manager._save()
+
+    # سه نشست آخر باید بمانند و قدیمی‌ترین‌ها حذف شوند
+    assert set(manager._sessions) == {1003, 1004, 1005}
+    with open(manager.file_path, encoding="utf-8") as f:
+        saved = json.load(f)
+    assert len(saved) == 3
+
+
+def test_default_persona_applies_to_new_sessions(temp_state_dir):
+    # پیش از رفع باگ، تنظیم DEFAULT_PERSONA هرگز به نشست‌ها منتقل نمی‌شد
+    manager = MemoryManager(state_dir=temp_state_dir, max_turns=5, default_persona="coder")
+    session = manager.get_or_create_session(4242)
+    assert session.persona_id == "coder"
+
+    messages = manager.get_messages_for_llm(4242)
+    assert "مهندس" in messages[0]["content"] or "نرم‌افزار" in messages[0]["content"]
+
+    # نامعتبر بودن شخصیت باید به general برگردد، نه کرش
+    fallback = MemoryManager(
+        state_dir=temp_state_dir, max_turns=5, default_persona="no-such-persona"
+    )
+    assert fallback.default_persona == "general"

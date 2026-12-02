@@ -377,3 +377,149 @@ async def test_privmsg_sends_short_message_as_single_line(sample_settings, memor
     await client.send_privmsg("#ai-chat", "درود")
 
     client._send.assert_awaited_once_with("PRIVMSG #ai-chat :درود")
+
+
+# ---------------------------------------------------------------- تست‌های رگرسیون
+
+
+@pytest.mark.asyncio
+async def test_irc_joins_channel_only_after_welcome_001(sample_settings, memory_manager):
+    # JOIN زودهنگام روی برخی شبکه‌ها بی‌صدا نادیده گرفته می‌شود؛
+    # باید پس از تأیید ثبت‌نام (001) ارسال شود
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    client._send = AsyncMock()
+
+    await client._handle_line(":server 001 IRCAIBot :Welcome to the IRC Network")
+
+    sent = [c.args[0] for c in client._send.call_args_list]
+    assert f"JOIN {sample_settings.irc_channel}" in sent
+    assert client._registered.is_set()
+
+
+@pytest.mark.asyncio
+async def test_irc_rotates_nick_on_433_and_uses_new_nick(sample_settings, memory_manager):
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    client._send = AsyncMock()
+    nick = sample_settings.irc_nickname
+
+    await client._handle_line(f":server 433 * {nick} :Nickname is already in use")
+
+    assert client.nick == f"{nick}_1"
+    sent = [c.args[0] for c in client._send.call_args_list]
+    assert f"NICK {nick}_1" in sent
+
+    # پیام‌های خودمان با نام جدید هم نباید پردازش شوند (جلوگیری از حلقه)
+    client.send_privmsg = AsyncMock()
+    await client._handle_line(f":{nick}_1!bot@host PRIVMSG #ai-chat :سلام")
+    client.send_privmsg.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_irc_nick_rotation_gives_up_after_max_attempts(
+    sample_settings, memory_manager, monkeypatch
+):
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    client._send = AsyncMock()
+    sleeps = []
+
+    async def fake_sleep(_):
+        sleeps.append(1)
+
+    monkeypatch.setattr("src.irc_client.asyncio.sleep", fake_sleep)
+
+    for _ in range(client.NICK_ROTATION_ATTEMPTS + 2):
+        await client._handle_line(":server 433 * nick :Nickname is already in use")
+
+    # پس از سقف تلاش‌ها، نام دیگر تغییر نمی‌کند (تا تایم‌اوت ثبت‌نام، اتصال تازه می‌شود)
+    assert client._nick_attempts > client.NICK_ROTATION_ATTEMPTS
+    assert client.nick.startswith(sample_settings.irc_nickname)
+
+
+@pytest.mark.asyncio
+async def test_irc_registration_timeout_raises_connection_error(
+    sample_settings, memory_manager, monkeypatch
+):
+    # سروری که هرگز 001 نمی‌فرستد نباید ربات را تا ابد کر و لال نگه دارد
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    client.REGISTER_TIMEOUT = 0.05
+    reader, writer = FakeReader(), FakeWriter()
+    monkeypatch.setattr(
+        "src.irc_client.asyncio.open_connection",
+        AsyncMock(return_value=(reader, writer)),
+    )
+
+    with pytest.raises(ConnectionError):
+        await client._connect_once()
+
+
+@pytest.mark.asyncio
+async def test_irc_allowlist_blocks_unknown_nick(sample_settings, memory_manager):
+    client = IRCClient(
+        settings=sample_settings.model_copy(update={"irc_allowed_nicks": "Ali, Bob"}),
+        memory=memory_manager,
+    )
+    client.send_privmsg = AsyncMock()
+    nick = sample_settings.irc_nickname
+
+    # «mallory» در فهرست سفید نیست، حتی اگر با حروف بزرگ/کوچک منشن کند
+    await client._handle_line(f":mallory!user@host PRIVMSG #ai-chat :{nick} سلام")
+    client.send_privmsg.assert_not_called()
+
+    # «ALI» مجاز است (تطبیق بدون حساسیت به بزرگی حروف)
+    with patch("src.irc_client.chat_generate", new_callable=AsyncMock) as mock_gen:
+        mock_gen.return_value = ("درود!", None, {})
+        await client._handle_line(f":ali!user@host PRIVMSG #ai-chat :{nick} سلام")
+    mock_gen.assert_called_once()
+    client.send_privmsg.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_irc_daily_quota_blocks_extra_messages(sample_settings, memory_manager):
+    client = IRCClient(
+        settings=sample_settings.model_copy(update={"daily_message_limit": 1}),
+        memory=memory_manager,
+    )
+    client.send_privmsg = AsyncMock()
+    nick = sample_settings.irc_nickname
+    line = f":alice!user@host PRIVMSG #ai-chat :{nick} سلام"
+
+    with patch("src.irc_client.chat_generate", new_callable=AsyncMock) as mock_gen:
+        mock_gen.return_value = ("درود!", None, {})
+        await client._handle_line(line)  # اولین پیام: مجاز
+        await client._handle_line(line)  # دومین پیام: سهمیه تمام است
+
+    mock_gen.assert_called_once()
+    last_reply = client.send_privmsg.call_args[0][1]
+    assert "سهمیهٔ روزانه" in last_reply
+    # دستورات رایگان (ریست) نباید سهمیه مصرف کنند و باید کار کنند
+    await client._handle_line(f":alice!user@host PRIVMSG #ai-chat :{nick} !reset")
+    assert "حافظه مکالمه پاک شد" in client.send_privmsg.call_args[0][1]
+
+
+@pytest.mark.asyncio
+async def test_irc_llm_error_pops_dangling_user_message(sample_settings, memory_manager):
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    client.send_privmsg = AsyncMock()
+    nick = sample_settings.irc_nickname
+    sender = "alice"
+
+    with patch("src.irc_client.chat_generate", new_callable=AsyncMock) as mock_gen:
+        mock_gen.side_effect = RuntimeError("مدل خراب است")
+        await client._handle_line(f":{sender}!user@host PRIVMSG #ai-chat :{nick} سلام")
+
+    # پرسش بی‌پاسخ نباید در حافظه بماند
+    assert memory_manager.get_history(IRCClient._chat_id_for(sender)) == []
+    assert "خطا در مدل" in client.send_privmsg.call_args[0][1]
+
+
+@pytest.mark.asyncio
+async def test_privmsg_preserves_code_indentation(sample_settings, memory_manager):
+    # تورفتگی بلوک کد نباید حذف شود؛ فقط فاصلهٔ انتهای خط گرفته می‌شود
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    client.SEND_DELAY = 0
+    client._send = AsyncMock()
+
+    await client.send_privmsg("#ai-chat", "کد:\n    def f():\n        return 1   ")
+
+    payloads = [_payload(c.args[0]) for c in client._send.call_args_list]
+    assert payloads == ["کد:", "    def f():", "        return 1"]

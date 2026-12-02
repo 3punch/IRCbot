@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from src.personas import get_persona
+from src.personas import PERSONAS, get_persona
 
 log = logging.getLogger("bot.memory")
 
@@ -38,13 +38,35 @@ class ChatSession:
 class MemoryManager:
     """مدیریت تاریخچه‌های چت با قابلیت ذخیره‌سازی محلی و بازیابی."""
 
-    def __init__(self, state_dir: str = ".state", max_turns: int = 15):
+    def __init__(
+        self,
+        state_dir: str = ".state",
+        max_turns: int = 15,
+        max_saved_sessions: int = 5000,
+        default_persona: str = "general",
+    ):
         self.state_dir = Path(state_dir)
         self.file_path = self.state_dir / "chat_memory.json"
         self.max_turns = max_turns
+        # سقف تعداد نشست‌های ماندگار روی دیسک (۰ = بدون سقف)؛ از این پس،
+        # نشست‌های کم‌کارآمدترین هنگام ذخیره حذف می‌شوند تا فایل حافظه بی‌حد رشد نکند.
+        self.max_saved_sessions = max_saved_sessions
+        # شخصیت پیش‌فرض نوبت‌های تازه؛ نامعتبر بودن آن به «general» برمی‌گردد
+        if default_persona in PERSONAS:
+            self.default_persona = default_persona
+        else:
+            log.warning(
+                "شخصیت پیش‌فرض «%s» وجود ندارد؛ از «general» استفاده می‌شود.",
+                default_persona,
+            )
+            self.default_persona = "general"
         self._lock = threading.Lock()
         self._sessions: dict[int, ChatSession] = {}
         self._load()
+
+    def _new_session(self, chat_id: int) -> ChatSession:
+        """ساخت نشست تازه با شخصیت پیش‌فرض پیکربندی‌شده."""
+        return ChatSession(chat_id=chat_id, persona_id=self.default_persona)
 
     def _load(self) -> None:
         """بارگذاری تاریخچه‌ها از دیسک."""
@@ -89,10 +111,33 @@ class MemoryManager:
 
         log.info("تعداد %d جلسه چت از دیسک بازیابی شد.", restored)
 
+    def _evict_old_sessions(self) -> None:
+        """حذف نشست‌های کم‌کارآمدترین هنگام عبور از سقف نگهداری (جلوگیری از رشد بی‌حد فایل)."""
+        if self.max_saved_sessions <= 0:
+            return
+        if len(self._sessions) <= self.max_saved_sessions:
+            return
+        # مرتب‌سازی با رشتهٔ ISO-8601 معتبر است؛ نشست‌های بی‌تاریخ در وهلهٔ اول حذف می‌شوند
+        ordered = sorted(
+            self._sessions.values(),
+            key=lambda s: s.updated_at or s.created_at,
+            reverse=True,
+        )
+        keep = {session.chat_id for session in ordered[: self.max_saved_sessions]}
+        removed = [cid for cid in self._sessions if cid not in keep]
+        for cid in removed:
+            del self._sessions[cid]
+        log.info(
+            "سقف %d نشست حافظه پر شد؛ %d نشست قدیمی حذف شد.",
+            self.max_saved_sessions,
+            len(removed),
+        )
+
     def _save(self) -> None:
         """ذخیره‌سازی تاریخچه‌ها روی دیسک به صورت امن."""
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True)
+            self._evict_old_sessions()
             export_data = {}
             for chat_id, sess in self._sessions.items():
                 export_data[str(chat_id)] = {
@@ -117,12 +162,12 @@ class MemoryManager:
     def get_or_create_session(self, chat_id: int) -> ChatSession:
         with self._lock:
             if chat_id not in self._sessions:
-                self._sessions[chat_id] = ChatSession(chat_id=chat_id)
+                self._sessions[chat_id] = self._new_session(chat_id)
             return self._sessions[chat_id]
 
     def add_user_message(self, chat_id: int, content: str) -> None:
         with self._lock:
-            session = self._sessions.setdefault(chat_id, ChatSession(chat_id=chat_id))
+            session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
             session.messages.append(ChatMessage(role="user", content=content))
             session.updated_at = datetime.now(timezone.utc).isoformat()
             self._prune(session)
@@ -130,7 +175,7 @@ class MemoryManager:
 
     def add_assistant_message(self, chat_id: int, content: str) -> None:
         with self._lock:
-            session = self._sessions.setdefault(chat_id, ChatSession(chat_id=chat_id))
+            session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
             session.messages.append(ChatMessage(role="assistant", content=content))
             session.updated_at = datetime.now(timezone.utc).isoformat()
             self._prune(session)
@@ -152,7 +197,7 @@ class MemoryManager:
 
     def set_persona(self, chat_id: int, persona_id: str) -> None:
         with self._lock:
-            session = self._sessions.setdefault(chat_id, ChatSession(chat_id=chat_id))
+            session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
             session.persona_id = persona_id
             session.custom_system_prompt = None
             session.updated_at = datetime.now(timezone.utc).isoformat()
@@ -160,14 +205,14 @@ class MemoryManager:
 
     def set_custom_prompt(self, chat_id: int, prompt: str) -> None:
         with self._lock:
-            session = self._sessions.setdefault(chat_id, ChatSession(chat_id=chat_id))
+            session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
             session.custom_system_prompt = prompt
             session.updated_at = datetime.now(timezone.utc).isoformat()
             self._save()
 
     def set_model(self, chat_id: int, model_name: str | None) -> None:
         with self._lock:
-            session = self._sessions.setdefault(chat_id, ChatSession(chat_id=chat_id))
+            session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
             session.model_override = model_name
             session.updated_at = datetime.now(timezone.utc).isoformat()
             self._save()
@@ -182,7 +227,7 @@ class MemoryManager:
     def get_messages_for_llm(self, chat_id: int) -> list[dict]:
         """آماده‌سازی آرایه پیام‌ها برای ارسال به Ollama (شامل پرامپت سیستم و سوابق)."""
         with self._lock:
-            session = self._sessions.setdefault(chat_id, ChatSession(chat_id=chat_id))
+            session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
 
             if session.custom_system_prompt:
                 system_text = session.custom_system_prompt
@@ -223,6 +268,23 @@ class MemoryManager:
                 self._save()
             return removed
 
+    def pop_last_user_message(self, chat_id: int) -> bool:
+        """حذف پیام کاربر در صورتی که آخرین پیام تاریخچه باشد.
+
+        برای واگرد نوبت ناموفق استفاده می‌شود: اگر مدل به هیچ‌وجه پاسخ نداد،
+        پرسش بی‌پاسخ در حافظه نماند تا گفتگوی بعدی با زمینهٔ آلوده ادامه نیابد.
+        """
+        with self._lock:
+            session = self._sessions.get(chat_id)
+            if not session or not session.messages:
+                return False
+            if session.messages[-1].role != "user":
+                return False
+            session.messages.pop()
+            session.updated_at = datetime.now(timezone.utc).isoformat()
+            self._save()
+            return True
+
     def get_stats(self, chat_id: int) -> dict:
         """دریافت وضعیت و آمار گفتگوی فعلی کاربر."""
         with self._lock:
@@ -231,7 +293,7 @@ class MemoryManager:
                 return {
                     "turns": 0,
                     "messages_count": 0,
-                    "persona_id": "general",
+                    "persona_id": self.default_persona,
                     "model_override": None,
                     "has_custom_prompt": False,
                 }

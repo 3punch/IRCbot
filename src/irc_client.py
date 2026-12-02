@@ -11,6 +11,7 @@ import re
 import ssl
 import zlib
 
+from src.access import DailyQuota, parse_nicks
 from src.config import Settings
 from src.llm import chat_generate
 from src.memory import MemoryManager
@@ -29,6 +30,10 @@ class IRCClient:
     RECONNECT_MAX_DELAY = 300.0
     # اتصالی که کمتر از این مدت دوام بیاورد «پایدار» حساب نمی‌شود و backoff صفر نمی‌شود
     RECONNECT_STABLE_SECONDS = 60.0
+    # مهلت پذیرش ثبت‌نام توسط سرور (دریافت 001)؛ پس از آن اتصال مجدد تلاش می‌شود
+    REGISTER_TIMEOUT = 30.0
+    # تعداد تلاش‌ها برای انتخاب نام مستعار جایگزین هنگام تداخل (433)
+    NICK_ROTATION_ATTEMPTS = 5
 
     # سقف سخت خط در پروتکل IRC: ۵۱۲ بایت شامل CRLF
     MAX_LINE_BYTES = 512
@@ -44,6 +49,17 @@ class IRCClient:
         self.writer: asyncio.StreamWriter | None = None
         self._running = False
         self._stopped = False
+        # نام مستعار فعال؛ در صورت تداخل (433) با پسوناد جایگزین می‌شود
+        self.nick = settings.irc_nickname
+        # فهرست سفید نام‌های مستعار IRC (خالی = ربات برای همه باز است)
+        self.allowed_nicks = parse_nicks(settings.irc_allowed_nicks)
+        # سهمیهٔ روزانه به‌ازای هر کاربر، مشابه ربات تلگرام
+        self.quota = DailyQuota(limit=settings.daily_message_limit)
+        # سیگنال تکمیل ثبت‌نام روی سرور (دریافت 001)؛ برای هر اتصال جدید بازنشانی می‌شود
+        self._registered = asyncio.Event()
+        # با close() فعال می‌شود تا انتظار backoff فوراً قطع شود
+        self._stop_event = asyncio.Event()
+        self._nick_attempts = 0
 
     @staticmethod
     def _chat_id_for(nick: str) -> int:
@@ -74,8 +90,20 @@ class IRCClient:
                 delay = self.RECONNECT_INITIAL_DELAY
 
             log.info("تلاش دوباره برای اتصال IRC پس از %.0f ثانیه...", delay)
-            await asyncio.sleep(delay)
+            await self._interruptible_sleep(delay)
             delay = min(delay * 2, self.RECONNECT_MAX_DELAY)
+
+    async def _interruptible_sleep(self, seconds: float) -> None:
+        """خواب backoff که با فراخوانی close() بی‌درنگ بیدار می‌شود."""
+        sleep_task = asyncio.ensure_future(asyncio.sleep(seconds))
+        stop_task = asyncio.ensure_future(self._stop_event.wait())
+        try:
+            await asyncio.wait({sleep_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (sleep_task, stop_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(sleep_task, stop_task, return_exceptions=True)
 
     async def _connect_once(self) -> float:
         """یک بار اتصال، ورود به کانال و شنود پیام‌ها تا قطع‌شدن اتصال.
@@ -84,8 +112,11 @@ class IRCClient:
         """
         server = self.settings.irc_server
         port = self.settings.irc_port
-        nick = self.settings.irc_nickname
-        channel = self.settings.irc_channel
+
+        # بازنشانی وضعیت ثبت‌نام برای هر تلاش اتصال تازه
+        self.nick = self.settings.irc_nickname
+        self._nick_attempts = 0
+        self._registered.clear()
 
         ssl_context = ssl.create_default_context() if self.settings.irc_use_tls else None
         log.info(
@@ -102,17 +133,32 @@ class IRCClient:
 
         try:
             self._running = True
-            # ثبت هویت در IRC
-            await self._send(f"NICK {nick}")
-            await self._send(f"USER {nick} 0 * :{nick} AI Assistant")
-
-            # ورود به کانال
-            await self._send(f"JOIN {channel}")
-            log.info("با موفقیت به کانال %s ملحق شدیم.", channel)
+            # ثبت هویت در IRC. JOIN عمداً همین‌جا ارسال نمی‌شود؛ روی شبکه‌هایی که
+            # ثبت‌نام را دیر تأیید می‌کنند یا نام مستعار رزرو شده است (433)،
+            # JOIN زودهنگام بی‌صدا نادیده گرفته می‌شود و ربات تا ابد در کانال نمی‌ماند.
+            # ارسال JOIN به تأیید ثبت‌نام (001) موکول شده و در _handle_line انجام می‌شود.
+            await self._send(f"NICK {self.nick}")
+            await self._send(f"USER {self.nick} 0 * :{self.nick} AI Assistant")
 
             buffer = ""
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.REGISTER_TIMEOUT
             while self._running:
-                data = await self.reader.read(2048)
+                if self._registered.is_set():
+                    data = await self.reader.read(2048)
+                else:
+                    # تا پیش از تأیید ثبت‌نام، اگر سرور ساکت بماند اتصال را می‌بندیم
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise ConnectionError(
+                            f"سرور IRC در {self.REGISTER_TIMEOUT:.0f} ثانیه ثبت‌نام را تأیید نکرد."
+                        )
+                    try:
+                        data = await asyncio.wait_for(self.reader.read(2048), timeout=remaining)
+                    except asyncio.TimeoutError as exc:
+                        raise ConnectionError(
+                            f"سرور IRC در {self.REGISTER_TIMEOUT:.0f} ثانیه ثبت‌نام را تأیید نکرد."
+                        ) from exc
                 if not data:
                     log.warning("اتصال IRC قطع شد؛ تلاش برای اتصال مجدد...")
                     break
@@ -151,6 +197,27 @@ class IRCClient:
             self.writer.write(f"{message}\r\n".encode())
             await self.writer.drain()
 
+    async def _rotate_nick(self) -> None:
+        """هشدار 433: نام مستعار در حال استفاده است؛ با پسوند عددی جایگزین تلاش کن.
+
+        بدون این کار، ربات با نام رزرو‌شده باقی می‌ماند، 001 هرگز نمی‌رسد،
+        JOIN ارسال نمی‌شود و ربات عملاً کر و لال می‌ماند.
+        """
+        self._nick_attempts += 1
+        if self._nick_attempts > self.NICK_ROTATION_ATTEMPTS:
+            log.error(
+                "برای نام مستعار «%s» جایگزینی پیدا نشد؛ منتظر پایان مهلت ثبت‌نام می‌مانیم.",
+                self.settings.irc_nickname,
+            )
+            return
+        self.nick = f"{self.settings.irc_nickname}_{self._nick_attempts}"
+        log.warning(
+            "نام مستعار «%s» قبلاً رزرو شده بود؛ تلاش با «%s».",
+            self.settings.irc_nickname,
+            self.nick,
+        )
+        await self._send(f"NICK {self.nick}")
+
     @staticmethod
     def _split_by_bytes(text: str, limit: int) -> list[str]:
         """تقسیم متن به تکه‌های حداکثر ``limit`` بایتی، بدون شکستن کاراکتر یونیکد."""
@@ -175,12 +242,15 @@ class IRCClient:
         سقف ۵۱۲ بایتی، طول کامل خط (پیشوند ``PRIVMSG <target> :`` و CRLF را هم
         شامل می‌شود) را می‌سنجد؛ شمارش کاراکتری برای متن فارسی که هر کاراکترش ۲
         بایت است سقف را رد می‌کرد و سرور خط را قطع یا پیام را رد می‌کرد.
+
+        فاصلهٔ ابتدای خطوط حفظ می‌شود تا تورفتگی بلوک‌های کد و ساختار پاسخ‌های
+        قالب‌بندی‌شدهٔ مدل در IRC از بین نرود؛ فقط فاصلهٔ انتهای خط گرفته می‌شود.
         """
         overhead = len(f"PRIVMSG {target} :".encode()) + 2 + self.SERVER_PREFIX_RESERVE
         limit = max(1, self.MAX_LINE_BYTES - overhead)
 
         for line in message.split("\n"):
-            line = line.strip()
+            line = line.rstrip()
             if not line:
                 continue
             for chunk in self._split_by_bytes(line, limit):
@@ -205,6 +275,22 @@ class IRCClient:
         prefix, _, rest = line[1:].partition(" ")
         head, _, msg_text = rest.partition(" :")
         params = head.split()
+        command = params[0] if params else ""
+
+        # اعداد پروتکل IRC: تأیید ثبت‌نام، تداخل نام مستعار و پایان لیست اعضا
+        if command == "001":  # RPL_WELCOME — ثبت‌نام کامل شد؛ حالا عضو کانال شو
+            self._registered.set()
+            await self._send(f"JOIN {self.settings.irc_channel}")
+            return
+        if command == "433":  # ERR_NICKNAMEINUSE — نام مستعار قبلاً رزرو شده است
+            await self._rotate_nick()
+            return
+        if command == "366":  # RPL_ENDOFNAMES — ورود به کانال تمام شد
+            joined = params[2] if len(params) > 2 else ""
+            if joined.lower() == self.settings.irc_channel.lower():
+                log.info("با موفقیت به کانال %s ملحق شدیم.", self.settings.irc_channel)
+            return
+
         if len(params) < 2 or params[0] != "PRIVMSG":
             return
 
@@ -212,15 +298,18 @@ class IRCClient:
         target = params[1]
         msg_text = msg_text.strip()
 
-        nick = self.settings.irc_nickname
-
         # پیام‌های خودمان را پردازش نکن (جلوگیری از حلقه پاسخ بی‌پایان)
-        if sender.lower() == nick.lower():
+        if sender.lower() == self.nick.lower():
             return
 
-        is_pm = target.lower() == nick.lower()
+        # کنترل دسترسی IRC: اگر فهرست سفید تنظیم شده باشد، فقط نام‌های مجاز
+        if self.allowed_nicks and sender.lower() not in self.allowed_nicks:
+            log.info("دسترسی IRC رد شد: کاربر «%s» در فهرست سفید نیست.", sender)
+            return
+
+        is_pm = target.lower() == self.nick.lower()
         # ذکر نام باید دقیقاً نام ربات باشد، نه ابتدای یک نام طولانی‌تر
-        mention = re.match(rf"@?{re.escape(nick)}(?=[\s:,!?]|$)", msg_text, re.IGNORECASE)
+        mention = re.match(rf"@?{re.escape(self.nick)}(?=[\s:,!?]|$)", msg_text, re.IGNORECASE)
         is_mentioned = mention is not None
 
         if not (is_pm or is_mentioned):
@@ -245,6 +334,14 @@ class IRCClient:
             await self.send_privmsg(reply_target, f"{sender}: {EMPTY_QUERY_REPLY}")
             return
 
+        # سهمیهٔ روزانه (مشابه ربات تلگرام)؛ پیش از مصرف، از دستورات رایگان گذشتیم
+        if not self.quota.try_consume(chat_id):
+            await self.send_privmsg(
+                reply_target,
+                f"{sender}: سهمیهٔ روزانهٔ شما به پایان رسیده است؛ فردا دوباره تلاش کنید.",
+            )
+            return
+
         # ذخیره و دریافت پاسخ LLM
         self.memory.add_user_message(chat_id, clean_query)
         messages = self.memory.get_messages_for_llm(chat_id)
@@ -267,11 +364,15 @@ class IRCClient:
             self.memory.add_assistant_message(chat_id, answer)
             await self.send_privmsg(reply_target, f"{sender}: {answer}")
         except Exception as exc:
+            # پرسش بی‌پاسخ در حافظه نماند تا گفتگوی بعدی آلوده نشود
+            self.memory.pop_last_user_message(chat_id)
             await self.send_privmsg(reply_target, f"{sender}: خطا در مدل - {exc}")
 
     async def close(self) -> None:
         """توقف کامل کلاینت و حلقهٔ اتصال مجدد، و بستن اتصال جاری."""
         self._stopped = True
+        # بیدارکردن فوری _interruptible_sleep تا پروسه بی‌درنگ خارج شود
+        self._stop_event.set()
         await self._close_connection()
 
     async def _close_connection(self) -> None:

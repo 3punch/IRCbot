@@ -601,3 +601,150 @@ async def test_model_callback_with_stale_index_is_rejected(sample_settings, memo
     assert memory_manager.get_model(1234, "default") == "default"
     mock_bot.edit_message_text.assert_not_called()
     query.answer.assert_awaited_once()
+
+
+# ---------------------------------------------------------------- تست‌های رگرسیون
+
+
+@pytest.mark.asyncio
+async def test_cmd_id_shows_chat_and_user_ids(sample_settings, memory_manager):
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"owner_user_ids": "222"}),
+        memory=memory_manager,
+    )
+    update, mock_bot = _private_update(chat_id=555, user_id=222, message_id=9, text="/id")
+    update.effective_user.username = "ali"
+
+    await bot.cmd_id(update, MagicMock())
+
+    text = mock_bot.send_message.call_args[1]["text"]
+    assert "`555`" in text
+    assert "`222`" in text
+    assert "@ali" in text
+    assert "مالک" in text
+
+
+@pytest.mark.asyncio
+async def test_group_reply_without_bot_username_keeps_other_mentions(
+    sample_settings, memory_manager
+):
+    from unittest.mock import patch
+
+    from telegram import constants
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = -100999
+    update = MagicMock()
+    update.effective_chat.id = chat_id
+    update.effective_chat.type = constants.ChatType.GROUP
+    update.message.message_id = 5
+    update.message.text = "@someone ببین این چیه؟"
+    reply_msg = MagicMock()
+    reply_msg.from_user.id = 9999
+    update.message.reply_to_message = reply_msg
+    update.message.entities = []
+
+    mock_bot = AsyncMock()
+    mock_bot.id = 9999
+    mock_bot.username = ""  # ربات بدون نام کاربری؛ حالت حاشیه‌ای
+    update.get_bot.return_value = mock_bot
+    context = MagicMock()
+    context.bot = mock_bot
+
+    captured: dict = {}
+
+    async def fake_stream(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        yield "پاسخ"
+
+    placeholder = MagicMock()
+    placeholder.message_id = 77
+    mock_bot.send_message.return_value = placeholder
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream(**k)):
+        await bot.handle_text_message(update, context)
+
+    user_msg = captured["messages"][-1]["content"]
+    # پیش از رفع باگ، الگوی «@\b» تمام منشن‌های متن را بدون @ می‌بلعید
+    assert user_msg == "@someone ببین این چیه؟"
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_without_partial_rolls_back_user_message(
+    sample_settings, memory_manager
+):
+    from unittest.mock import patch
+
+    from src.llm import OllamaConnectionError
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = 611
+    update, mock_bot = _private_update(chat_id=chat_id, user_id=42, message_id=3, text="سلام")
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def broken_stream(**kwargs):
+        raise OllamaConnectionError("سرور پایین است")
+        yield ""  # pragma: no cover
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: broken_stream()):
+        await bot.handle_text_message(update, context)
+
+    # پرسش بی‌پاسخ نباید در حافظه بماند؛ وگرنه نوبت بعد با زمینهٔ آلوده ارسال می‌شد
+    assert memory_manager.get_stats(chat_id)["messages_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_with_partial_saves_partial_as_assistant(
+    sample_settings, memory_manager
+):
+    from unittest.mock import patch
+
+    from src.llm import OllamaTimeoutError
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = 612
+    update, mock_bot = _private_update(chat_id=chat_id, user_id=42, message_id=3, text="سلام")
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def broken_stream(**kwargs):
+        yield "بخشی از پاسخ"
+        raise OllamaTimeoutError("زمان تمام شد")
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: broken_stream()):
+        await bot.handle_text_message(update, context)
+
+    stats = memory_manager.get_stats(chat_id)
+    # پاسخ ناقصی که کاربر دید باید به عنوان پیام دستیار ثبت شود
+    assert stats["messages_count"] == 2
+    history = memory_manager.get_history(chat_id)
+    assert history[-1].role == "assistant"
+    assert history[-1].content == "بخشی از پاسخ"
+
+
+@pytest.mark.asyncio
+async def test_send_retries_on_transient_network_error(
+    sample_settings, memory_manager, monkeypatch
+):
+    from telegram.error import TimedOut
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update = MagicMock()
+    update.effective_chat.id = 778
+    mock_bot = AsyncMock()
+    update.get_bot.return_value = mock_bot
+    # قبلاً فقط RetryAfter تلاش دوباره داشت و TimedOut پیام را می‌بلعید
+    mock_bot.send_message.side_effect = [TimedOut("timeout"), MagicMock()]
+
+    waits: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr("src.telegram_bot.asyncio.sleep", fake_sleep)
+
+    await bot._send_safe_message(update, "سلام")
+
+    assert mock_bot.send_message.call_count == 2
+    assert waits, "بین تلاش‌ها باید مکث کوتاه اعمال شود"

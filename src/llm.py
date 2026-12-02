@@ -84,9 +84,15 @@ async def iter_ollama_deltas(lines: AsyncIterator[str]) -> AsyncIterator[str]:
         except json.JSONDecodeError:
             log.debug("خط NDJSON نامعتبر در جریان اولاما نادیده گرفته شد.")
             continue
+        # یک سطر JSON معتبر ولی غیر از dictionary (مثلاً آرایه) نباید کل جریان را بشکند
+        if not isinstance(data, dict):
+            log.debug("NDJSON غیرمنتظره در جریان اولاما نادیده گرفته شد.")
+            continue
         if data.get("error"):
             raise LLMError(str(data["error"]))
-        message = data.get("message") or {}
+        message = data.get("message")
+        if not isinstance(message, dict):
+            continue
         delta = message.get("content") or ""
         if delta:
             yield delta
@@ -109,10 +115,16 @@ async def iter_openai_sse_deltas(lines: AsyncIterator[str]) -> AsyncIterator[str
         except json.JSONDecodeError:
             log.debug("خط SSE نامعتبر در جریان API نادیده گرفته شد.")
             continue
-        choices = data.get("choices") or []
-        if not choices:
+        # ساختار غیرمنتظره (مثلاً JSON غیر از dictionary) جریان را متوقف نمی‌کند
+        if not isinstance(data, dict):
             continue
-        delta = (choices[0].get("delta") or {}).get("content") or ""
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            continue
+        delta_obj = choices[0].get("delta")
+        if not isinstance(delta_obj, dict):
+            continue
+        delta = delta_obj.get("content") or ""
         if delta:
             yield delta
 
@@ -311,6 +323,20 @@ async def get_available_models(host: str, timeout: float = 10.0) -> list[str]:
         return []
 
 
+def _int_or_zero(value: Any) -> int:
+    """مقدار را به int تبدیل می‌کند؛ اولاما گاهی فیلدهای آماری را null برمی‌گرداند."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def ollama_stats(result_data: dict[str, Any]) -> dict[str, Any]:
+    """استخراج آمار زمان/توکن از پاسخ اولاما، با تحمل فیلدهای غایب یا null."""
+    return {
+        "total_duration_ms": _int_or_zero(result_data.get("total_duration")) // 1_000_000,
+        "prompt_eval_count": _int_or_zero(result_data.get("prompt_eval_count")),
+        "eval_count": _int_or_zero(result_data.get("eval_count")),
+    }
+
+
 async def chat_generate_api(
     base_url: str,
     api_key: str,
@@ -339,7 +365,11 @@ async def chat_generate_api(
         if res.status_code != 200:
             raise LLMError(f"خطا در فراخوانی API ابری (کد {res.status_code}): {res.text}")
         data = res.json()
-        raw_content = data["choices"][0]["message"]["content"]
+        # ساختار پاسخ باید دقیقاً طبق قرارداد OpenAI باشد؛ در غیر این صورت پیام روشن می‌دهیم
+        try:
+            raw_content = data["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LLMError(f"پاسخ API ابری ساختار نامعتبر دارد: {exc}") from exc
         thinking, final_answer = extract_thinking(raw_content)
         return final_answer, thinking, {"source": "api", "model": model}
 
@@ -417,16 +447,14 @@ async def chat_generate(
                 raise LLMError(f"پاسخ ناموفق از اولاما (کد {res.status_code}): {res.text}")
 
             result_data = res.json()
-            message_obj = result_data.get("message", {})
-            raw_content = message_obj.get("content", "")
+            if not isinstance(result_data, dict):
+                raise LLMError("پاسخ اولاما dictionary معتبر نیست.")
+            message_obj = result_data.get("message") or {}
+            raw_content = message_obj.get("content") or ""
 
             thinking, final_answer = extract_thinking(raw_content)
 
-            stats = {
-                "total_duration_ms": result_data.get("total_duration", 0) // 1_000_000,
-                "prompt_eval_count": result_data.get("prompt_eval_count", 0),
-                "eval_count": result_data.get("eval_count", 0),
-            }
+            stats = ollama_stats(result_data)
 
             return final_answer, thinking, stats
 

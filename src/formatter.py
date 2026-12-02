@@ -7,6 +7,10 @@ from __future__ import annotations
 # سقف ایمن کاراکترهای تلگرام (سقف تلگرام ۴۰۹۶ است، ما ۳۹۰۰ می‌گذاریم تا جا برای کاراکترهای اضافی باشد)
 MAX_CHUNK_SIZE = 3900
 
+# سقف طول برچسب زبان بلوک کد (```python). یک برچسب بی‌حد ممکن است خودِ خط fence را
+# از سقف پیام بلندتر کند و بخش نهایی را بشکند؛ بنابراین کوتاه می‌شود.
+MAX_CODE_FENCE_LANG = 24
+
 
 def split_message(text: str, max_size: int = MAX_CHUNK_SIZE) -> list[str]:
     """
@@ -45,7 +49,8 @@ def split_message(text: str, max_size: int = MAX_CHUNK_SIZE) -> list[str]:
             current_code_lang = ""
         else:
             in_code_block = True
-            current_code_lang = line[3:].strip()
+            # برچسب زبان غیرمعمولِ بلند نباید خودِ خط fence را از سقف پیام بلندتر کند
+            current_code_lang = line[3:].strip()[:MAX_CODE_FENCE_LANG]
 
     def append_line(line: str) -> None:
         nonlocal current_length
@@ -86,8 +91,12 @@ def split_message(text: str, max_size: int = MAX_CHUNK_SIZE) -> list[str]:
             if separator + len(rest) + reserve <= available:
                 reopen_block()
                 if is_fence:
+                    # خط fence به شکل استاندارد نوشته می‌شود تا برچسب زبان کوتاه‌شده
+                    # با بلوک‌های بازشدنی در بخش‌های بعدی دقیقاً یکسان بماند
                     toggle_fence(stripped)
-                append_line(rest)
+                    append_line(code_fence())
+                else:
+                    append_line(rest)
                 break
 
             # جای کافی نیست؛ بخش فعلی را می‌بندیم و دوباره تلاش می‌کنیم
@@ -99,7 +108,7 @@ def split_message(text: str, max_size: int = MAX_CHUNK_SIZE) -> list[str]:
                 # تنها با سقف‌های بسیار کوچک رخ می‌دهد؛ خط fence قابل شکستن نیست
                 reopen_block()
                 toggle_fence(stripped)
-                append_line(rest)
+                append_line(code_fence())
                 break
 
             # حتی یک بخش خالی هم جا نمی‌کند: خط باید اجباری شکسته شود

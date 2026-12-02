@@ -6,8 +6,9 @@
     make run
 """
 
-import asyncio
 import sys
+
+from telegram.error import InvalidToken
 
 from src.config import get_settings
 from src.logging_config import setup_logging
@@ -16,13 +17,6 @@ from src.telegram_bot import TelegramLLMBot
 
 
 def main() -> None:
-    # تضمین وجود Event Loop فعال در Thread اصلی (مخصوصاً در پایتون ۳.۱۱+)
-    try:
-        asyncio.get_event_loop()
-    except RuntimeError:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-
     settings = get_settings()
     logger = setup_logging(settings.log_level)
 
@@ -47,6 +41,8 @@ def main() -> None:
     memory = MemoryManager(
         state_dir=settings.state_dir,
         max_turns=settings.max_history_turns,
+        max_saved_sessions=settings.max_saved_sessions,
+        default_persona=settings.default_persona,
     )
 
     # ساخت و اجرای بات تلگرام
@@ -54,7 +50,17 @@ def main() -> None:
     app = bot_service.build_application()
 
     logger.info("🟢 ربات تلگرام با موفقیت فعال شد و در حال دریافت پیام‌ها است...")
-    app.run_polling(drop_pending_updates=True)
+    try:
+        app.run_polling(drop_pending_updates=True)
+    except InvalidToken:
+        # بدون این گرفتن، کاربر فقط یک Traceback بلند می‌دید
+        logger.error(
+            "❌ توکن ربات تلگرام نامعتبر یا لغو شده است!\n"
+            "توکن صحیح را از @BotFather گرفته و در TELEGRAM_BOT_TOKEN قرار دهید."
+        )
+        sys.exit(1)
+    except KeyboardInterrupt:
+        logger.info("⏹ توقف ربات توسط کاربر درخواست شد؛ خداحافظ!")
 
 
 if __name__ == "__main__":

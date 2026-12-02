@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from datetime import timedelta
 from typing import Any
 
 from telegram import (
@@ -16,7 +17,7 @@ from telegram import (
     constants,
 )
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, RetryAfter
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -44,16 +45,55 @@ from src.personas import get_persona, list_personas
 
 log = logging.getLogger("bot.telegram")
 
+# فاصلهٔ ایمنی اضافه بر زمان اعلام‌شدهٔ تلگرام هنگام محدودیت نرخ
+RETRY_AFTER_MARGIN = 0.5
+
+
+def _retry_after_seconds(exc: RetryAfter) -> float:
+    """تبدیل retry_after (int یا timedelta) به ثانیه، با کمی حاشیهٔ ایمنی."""
+    value = exc.retry_after
+    seconds = value.total_seconds() if isinstance(value, timedelta) else float(value)
+    return seconds + RETRY_AFTER_MARGIN
+
 
 class TelegramLLMBot:
     # فاصله بین ویرایش‌های پیش‌نمایش استریم (تلگرام محدودیت نرخ ویرایش پیام دارد)
     STREAM_EDIT_INTERVAL = 1.5
     THINKING_PLACEHOLDER = "⏳ در حال فکر کردن…"
+    # حداکثر تلاش برای ارسال/ویرایش پیام وقتی تلگرام محدودیت نرخ اعمال می‌کند
+    MAX_SEND_ATTEMPTS = 3
 
     def __init__(self, settings: Settings, memory: MemoryManager):
         self.settings = settings
         self.memory = memory
         self.app: Application | None = None
+        # هر چت قفل خودش را دارد تا پیام‌های هم‌زمان چند فراخوانی موازی مدل نسازند
+        self._chat_locks: dict[int, asyncio.Lock] = {}
+
+    def _lock_for(self, chat_id: int) -> asyncio.Lock:
+        """قفل مخصوص هر چت؛ تا پایان پاسخ پیام قبلی، پیام بعدی همان چت صبر می‌کند."""
+        lock = self._chat_locks.get(chat_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._chat_locks[chat_id] = lock
+        return lock
+
+    async def _call_with_retry(self, method: Any, **kwargs: Any) -> Any:
+        """فراخوانی متد Bot با صبر و تلاش دوباره در صورت محدودیت نرخ تلگرام."""
+        for attempt in range(1, self.MAX_SEND_ATTEMPTS + 1):
+            try:
+                return await method(**kwargs)
+            except RetryAfter as exc:
+                if attempt == self.MAX_SEND_ATTEMPTS:
+                    raise
+                wait = _retry_after_seconds(exc)
+                log.warning(
+                    "تلگرام محدودیت نرخ اعمال کرد؛ %.1f ثانیه صبر و تلاش دوباره (%d/%d).",
+                    wait,
+                    attempt,
+                    self.MAX_SEND_ATTEMPTS - 1,
+                )
+                await asyncio.sleep(wait)
 
     async def _auto_stop(self, app: Application, minutes: float) -> None:
         """خاموش‌سازی تمیز ربات پس از مدت مشخص (برای چرخش بین Jobهای GitHub Actions)."""
@@ -374,22 +414,25 @@ class TelegramLLMBot:
         else:
             user_text = raw_text
 
-        # افزودن پیام کاربر به حافظه
-        self.memory.add_user_message(chat_id, user_text)
+        # پیام‌های هم‌زمان یک چت پشت سر هم پردازش می‌شوند تا چند فراخوانی موازی مدل
+        # ساخته نشود و ترتیب پرسش/پاسخ در حافظه به‌هم نریزد
+        async with self._lock_for(chat_id):
+            # افزودن پیام کاربر به حافظه
+            self.memory.add_user_message(chat_id, user_text)
 
-        # دریافت سوابق گفتگو برای ارسال به Ollama
-        messages = self.memory.get_messages_for_llm(chat_id)
-        active_model = self.memory.get_model(chat_id, self.settings.model_name)
+            # دریافت سوابق گفتگو برای ارسال به Ollama
+            messages = self.memory.get_messages_for_llm(chat_id)
+            active_model = self.memory.get_model(chat_id, self.settings.model_name)
 
-        # تولید پاسخ به صورت جریانی و نمایش تدریجی آن
-        await self._stream_reply(
-            update=update,
-            context=context,
-            chat_id=chat_id,
-            is_group=is_group,
-            messages=messages,
-            active_model=active_model,
-        )
+            # تولید پاسخ به صورت جریانی و نمایش تدریجی آن
+            await self._stream_reply(
+                update=update,
+                context=context,
+                chat_id=chat_id,
+                is_group=is_group,
+                messages=messages,
+                active_model=active_model,
+            )
 
     # ---------------------------------------------------------------- پاسخ جریانی (Streaming)
 
@@ -421,7 +464,8 @@ class TelegramLLMBot:
         received: list[str] = []
 
         try:
-            placeholder = await bot.send_message(
+            placeholder = await self._call_with_retry(
+                bot.send_message,
                 chat_id=chat_id,
                 text=self.THINKING_PLACEHOLDER,
                 reply_to_message_id=(update.message.message_id if is_group else None),
@@ -610,7 +654,8 @@ class TelegramLLMBot:
     ) -> None:
         """ویرایش پیام با شناسه آن؛ اگر Markdown نامعتبر باشد به متن ساده برمی‌گردد."""
         try:
-            await bot.edit_message_text(
+            await self._call_with_retry(
+                bot.edit_message_text,
                 chat_id=chat_id,
                 message_id=message_id,
                 text=text,
@@ -643,7 +688,8 @@ class TelegramLLMBot:
         bot = update.get_bot()
 
         try:
-            await bot.send_message(
+            await self._call_with_retry(
+                bot.send_message,
                 chat_id=chat_id,
                 text=text,
                 parse_mode=ParseMode.MARKDOWN,
@@ -654,7 +700,8 @@ class TelegramLLMBot:
         except BadRequest as e:
             log.warning("ارسال با Markdown با شکست مواجه شد (%s)، تلاش با متن ساده...", e)
             try:
-                await bot.send_message(
+                await self._call_with_retry(
+                    bot.send_message,
                     chat_id=chat_id,
                     text=text,
                     parse_mode=None,

@@ -217,3 +217,92 @@ async def test_auto_stop_uses_stop_running(sample_settings, memory_manager):
     # app.stop() از داخل Task باعث Deadlock می‌شد؛ باید stop_running صدا زده شود
     app.stop_running.assert_called_once()
     app.stop.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_messages_for_same_chat_are_serialized(sample_settings, memory_manager):
+    import asyncio
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = 4321
+    active = 0
+    overlapped = False
+
+    async def fake_stream(**kwargs):
+        nonlocal active, overlapped
+        active += 1
+        if active > 1:
+            overlapped = True
+        await asyncio.sleep(0.02)
+        yield "پاسخ"
+        active -= 1
+
+    def make_update(message_id: int, text: str):
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_chat.type = "private"
+        update.message.message_id = message_id
+        update.message.text = text
+        mock_bot = AsyncMock()
+        mock_bot.username = "testbot"
+        mock_bot.id = 9999
+        placeholder = MagicMock()
+        placeholder.message_id = message_id + 100
+        mock_bot.send_message.return_value = placeholder
+        update.get_bot.return_value = mock_bot
+        return update
+
+    context = MagicMock()
+    first = make_update(1, "پرسش اول")
+    second = make_update(2, "پرسش دوم")
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream()):
+        await asyncio.gather(
+            bot.handle_text_message(first, context),
+            bot.handle_text_message(second, context),
+        )
+
+    # بدون قفل هر چت، دو فراخوانی مدل هم‌زمان اجرا می‌شدند
+    assert overlapped is False
+    # ترتیب پرسش/پاسخ باید جفت و مرتب بماند
+    roles = [m.role for m in memory_manager.get_or_create_session(chat_id).messages]
+    assert roles == ["user", "assistant", "user", "assistant"]
+
+
+def test_retry_after_seconds_handles_int_and_timedelta():
+    from datetime import timedelta
+
+    from telegram.error import RetryAfter
+
+    from src.telegram_bot import _retry_after_seconds
+
+    assert _retry_after_seconds(RetryAfter(2)) == pytest.approx(2.5)
+    assert _retry_after_seconds(RetryAfter(timedelta(seconds=1))) == pytest.approx(1.5)
+
+
+@pytest.mark.asyncio
+async def test_send_message_retries_after_flood_control(
+    sample_settings, memory_manager, monkeypatch
+):
+    from telegram.error import RetryAfter
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update = MagicMock()
+    update.effective_chat.id = 777
+    mock_bot = AsyncMock()
+    update.get_bot.return_value = mock_bot
+    mock_bot.send_message.side_effect = [RetryAfter(2), MagicMock()]
+
+    waits: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr("src.telegram_bot.asyncio.sleep", fake_sleep)
+
+    await bot._send_safe_message(update, "سلام")
+
+    # اولین ارسال با محدودیت نرخ رد شد و پس از صبر، ارسال دوباره انجام شد
+    assert mock_bot.send_message.call_count == 2
+    assert waits and waits[0] == pytest.approx(2.5)

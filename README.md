@@ -273,7 +273,7 @@ IRCbot/
 │   └── audio.py                # STT/TTS با APIهای سازگار با OpenAI
 ├── web/
 │   └── index.html              # رابط کاربری تک‌فایلهٔ داشبورد (RTL، تم تیره)
-├── tests/                      # ۲۴۳ تست جامع واحد و یکپارچگی
+├── tests/                      # ۲۴۵ تست جامع واحد و یکپارچگی
 ├── .env.example                # قالب متغیرهای محیطی
 ├── Dockerfile                  # ایمیج بهینه ربات
 ├── docker-compose.yml          # اجرای خودکار همراه با Ollama

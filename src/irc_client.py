@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import ssl
 import zlib
 
 from src.config import Settings
@@ -23,12 +24,19 @@ EMPTY_QUERY_REPLY = "بله؟ در خدمتم، سوالت را بنویس."
 class IRCClient:
     """کلاینت IRC برای پاسخگویی به چت‌ها با استفاده از موتور LLM."""
 
+    # تأخیر اولیه و سقف backoff بین تلاش‌های اتصال مجدد (ثانیه)
+    RECONNECT_INITIAL_DELAY = 5.0
+    RECONNECT_MAX_DELAY = 300.0
+    # اتصالی که کمتر از این مدت دوام بیاورد «پایدار» حساب نمی‌شود و backoff صفر نمی‌شود
+    RECONNECT_STABLE_SECONDS = 60.0
+
     def __init__(self, settings: Settings, memory: MemoryManager):
         self.settings = settings
         self.memory = memory
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
         self._running = False
+        self._stopped = False
 
     @staticmethod
     def _chat_id_for(nick: str) -> int:
@@ -40,34 +48,63 @@ class IRCClient:
         return zlib.crc32(nick.lower().encode("utf-8"))
 
     async def connect_and_run(self) -> None:
-        """اتصال به سرور IRC، ورود به کانال و شنود پیام‌ها."""
+        """اتصال به سرور IRC و تلاش دوباره با backoff تا زمان توقف صریح."""
+        delay = self.RECONNECT_INITIAL_DELAY
+        while not self._stopped:
+            try:
+                connected_for = await self._connect_once()
+            except Exception as exc:
+                # CancelledError زیرکلاس Exception نیست و همین‌جا بالا می‌رود
+                log.warning("اتصال با سرور IRC برقرار نشد: %s", exc)
+                connected_for = 0.0
+
+            if self._stopped:
+                break
+
+            # فقط اتصال پایدار backoff را به کمترین مقدار برمی‌گرداند؛ سروری که
+            # بلافاصله قطع می‌کند نباید باعث حلقهٔ اتصال پشت‌سرهم شود
+            if connected_for >= self.RECONNECT_STABLE_SECONDS:
+                delay = self.RECONNECT_INITIAL_DELAY
+
+            log.info("تلاش دوباره برای اتصال IRC پس از %.0f ثانیه...", delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, self.RECONNECT_MAX_DELAY)
+
+    async def _connect_once(self) -> float:
+        """یک بار اتصال، ورود به کانال و شنود پیام‌ها تا قطع‌شدن اتصال.
+
+        مدت دوام اتصال (ثانیه) را برمی‌گرداند؛ اگر اتصال برقرار نشود استثنا بالا می‌رود.
+        """
         server = self.settings.irc_server
         port = self.settings.irc_port
         nick = self.settings.irc_nickname
         channel = self.settings.irc_channel
 
-        log.info("در حال اتصال به سرور IRC در %s:%d ...", server, port)
+        ssl_context = ssl.create_default_context() if self.settings.irc_use_tls else None
+        log.info(
+            "در حال اتصال به سرور IRC در %s:%d%s ...",
+            server,
+            port,
+            " (TLS)" if ssl_context else "",
+        )
+        self.reader, self.writer = await asyncio.open_connection(server, port, ssl=ssl_context)
+        connected_at = asyncio.get_running_loop().time()
+
         try:
-            self.reader, self.writer = await asyncio.open_connection(server, port)
-        except Exception as exc:
-            log.error("خطا در برقراری اتصال با سرور IRC: %s", exc)
-            return
+            self._running = True
+            # ثبت هویت در IRC
+            await self._send(f"NICK {nick}")
+            await self._send(f"USER {nick} 0 * :{nick} AI Assistant")
 
-        self._running = True
-        # ثبت هویت در IRC
-        await self._send(f"NICK {nick}")
-        await self._send(f"USER {nick} 0 * :{nick} AI Assistant")
+            # ورود به کانال
+            await self._send(f"JOIN {channel}")
+            log.info("با موفقیت به کانال %s ملحق شدیم.", channel)
 
-        # ورود به کانال
-        await self._send(f"JOIN {channel}")
-        log.info("با موفقیت به کانال %s ملحق شدیم.", channel)
-
-        buffer = ""
-        while self._running:
-            try:
+            buffer = ""
+            while self._running:
                 data = await self.reader.read(2048)
                 if not data:
-                    log.warning("اتصال IRC قطع شد.")
+                    log.warning("اتصال IRC قطع شد؛ تلاش برای اتصال مجدد...")
                     break
 
                 buffer += data.decode("utf-8", errors="replace")
@@ -77,11 +114,9 @@ class IRCClient:
                 for line in lines:
                     await self._handle_line(line)
 
-            except Exception as exc:
-                log.error("خطا در حلقه پیام‌های IRC: %s", exc)
-                break
-
-        await self.close()
+            return asyncio.get_running_loop().time() - connected_at
+        finally:
+            await self._close_connection()
 
     async def _send(self, message: str) -> None:
         if self.writer:
@@ -182,10 +217,19 @@ class IRCClient:
             await self.send_privmsg(reply_target, f"{sender}: خطا در مدل - {exc}")
 
     async def close(self) -> None:
+        """توقف کامل کلاینت و حلقهٔ اتصال مجدد، و بستن اتصال جاری."""
+        self._stopped = True
+        await self._close_connection()
+
+    async def _close_connection(self) -> None:
+        """بستن اتصال جاری بدون متوقف‌کردن حلقهٔ اتصال مجدد."""
         self._running = False
-        if self.writer:
+        if not self.writer:
+            return
+        try:
             self.writer.close()
-            try:
-                await self.writer.wait_closed()
-            except Exception:
-                pass
+            await self.writer.wait_closed()
+        except Exception:
+            pass
+        self.reader = None
+        self.writer = None

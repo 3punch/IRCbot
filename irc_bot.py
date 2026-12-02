@@ -16,9 +16,21 @@ async def main_async() -> None:
     settings = get_settings()
     logger = setup_logging(settings.log_level)
 
+    if not settings.irc_enabled:
+        logger.warning(
+            "کلاینت IRC غیرفعال است (IRC_ENABLED=false)؛ "
+            "برای اجرا آن را در فایل .env روی true بگذارید."
+        )
+        return
+
     logger.info("=" * 60)
     logger.info("🚀 در حال راه‌اندازی کلاینت IRC برای چت با LLM...")
-    logger.info("🔹 سرور: %s:%d", settings.irc_server, settings.irc_port)
+    logger.info(
+        "🔹 سرور: %s:%d%s",
+        settings.irc_server,
+        settings.irc_port,
+        " (TLS)" if settings.irc_use_tls else "",
+    )
     logger.info("🔹 کانال: %s", settings.irc_channel)
     logger.info("🔹 نام مستعار: %s", settings.irc_nickname)
     logger.info("=" * 60)

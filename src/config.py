@@ -64,6 +64,8 @@ class Settings(BaseSettings):
     irc_port: int = Field(default=6667, alias="IRC_PORT")
     irc_channel: str = Field(default="#ai-chat", alias="IRC_CHANNEL")
     irc_nickname: str = Field(default="IRCAIBot", alias="IRC_NICKNAME")
+    # استفاده از TLS برای اتصال IRC (برای Libera.Chat معمولاً پورت 6697)
+    irc_use_tls: bool = Field(default=False, alias="IRC_USE_TLS")
 
     @field_validator("ollama_host")
     @classmethod

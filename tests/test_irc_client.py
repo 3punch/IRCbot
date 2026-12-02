@@ -1,8 +1,56 @@
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from src.irc_client import IRCClient
+
+
+class FakeReader:
+    """خوانندهٔ ساختگی سوکت که تکه‌های آماده را یکی‌یکی برمی‌گرداند."""
+
+    def __init__(self) -> None:
+        self.chunks: list[bytes] = []
+        self._ready = asyncio.Event()
+
+    def feed(self, chunk: bytes) -> None:
+        """تکهٔ تازه را مثل رسیدن داده روی سوکت در دسترس می‌گذارد."""
+        self.chunks.append(chunk)
+        self._ready.set()
+
+    async def read(self, _size: int) -> bytes:
+        while not self.chunks:
+            self._ready.clear()
+            await self._ready.wait()
+        return self.chunks.pop(0)
+
+
+class FakeWriter:
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def write(self, data: bytes) -> None:
+        self.lines.extend(data.decode().split("\r\n")[:-1])
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    async def wait_closed(self) -> None:
+        pass
+
+
+async def wait_until(predicate, timeout: float = 2.0) -> None:
+    """انتظار تا برقرارشدن یک شرط، بدون خوابیدن قطعی."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("شرط مورد انتظار در زمان مقرر برقرار نشد")
 
 
 @pytest.mark.asyncio
@@ -190,3 +238,87 @@ async def test_irc_connection_uses_tls_only_when_enabled(
         await client._connect_once()
 
     assert (captured["ssl"] is not None) is use_tls
+
+
+@pytest.mark.asyncio
+async def test_irc_answers_ping_while_llm_call_is_pending(
+    sample_settings, memory_manager, monkeypatch
+):
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    reader, writer = FakeReader(), FakeWriter()
+    monkeypatch.setattr(
+        "src.irc_client.asyncio.open_connection",
+        AsyncMock(return_value=(reader, writer)),
+    )
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_generate(**_kwargs):
+        started.set()
+        await release.wait()
+        return ("پاسخ", None, {})
+
+    monkeypatch.setattr("src.irc_client.chat_generate", slow_generate)
+
+    nick = sample_settings.irc_nickname
+    reader.feed(f":alice!user@host PRIVMSG #ai-chat :{nick} سلام\r\n".encode())
+    task = asyncio.create_task(client._connect_once())
+    await asyncio.wait_for(started.wait(), 2)
+
+    # در حالی که LLM هنوز پاسخ نداده، PING باید همان لحظه جواب بگیرد
+    reader.feed(b"PING :server.libera.chat\r\n")
+    await wait_until(lambda: "PONG :server.libera.chat" in writer.lines)
+    assert not release.is_set()
+
+    release.set()
+    await wait_until(lambda: any("alice: پاسخ" in line for line in writer.lines))
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_irc_processes_queued_lines_in_order(sample_settings, memory_manager, monkeypatch):
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    handled: list[str] = []
+
+    async def fake_handle(line: str) -> None:
+        handled.append(line)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(client, "_handle_line", fake_handle)
+    pending: asyncio.Queue[str] = asyncio.Queue()
+    for line in ("one", "two", "three"):
+        pending.put_nowait(line)
+
+    worker = asyncio.create_task(client._process_lines(pending))
+    await wait_until(lambda: len(handled) == 3)
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+
+    assert handled == ["one", "two", "three"]
+
+
+@pytest.mark.asyncio
+async def test_irc_processor_survives_failing_line(sample_settings, memory_manager, monkeypatch):
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    handled: list[str] = []
+
+    async def fake_handle(line: str) -> None:
+        handled.append(line)
+        if line == "bad":
+            raise ValueError("خرابی عمدی")
+
+    monkeypatch.setattr(client, "_handle_line", fake_handle)
+    pending: asyncio.Queue[str] = asyncio.Queue()
+    for line in ("bad", "good"):
+        pending.put_nowait(line)
+
+    worker = asyncio.create_task(client._process_lines(pending))
+    await wait_until(lambda: handled == ["bad", "good"])
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker

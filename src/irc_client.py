@@ -90,6 +90,9 @@ class IRCClient:
         self.reader, self.writer = await asyncio.open_connection(server, port, ssl=ssl_context)
         connected_at = asyncio.get_running_loop().time()
 
+        pending: asyncio.Queue[str] = asyncio.Queue()
+        handler = asyncio.create_task(self._process_lines(pending))
+
         try:
             self._running = True
             # ثبت هویت در IRC
@@ -112,11 +115,29 @@ class IRCClient:
                 buffer = lines.pop()
 
                 for line in lines:
-                    await self._handle_line(line)
+                    # PING باید همان لحظه پاسخ بگیرد؛ اگر پشت یک فراخوانی طولانی LLM
+                    # در صف بیفتد، سرور در اثنای پاسخ‌گویی اتصال را قطع می‌کند و
+                    # پاسخ کاربر گم می‌شود. بقیهٔ خط‌ها به ترتیب و جدا پردازش می‌شوند.
+                    if line.startswith("PING"):
+                        await self._handle_line(line)
+                    else:
+                        pending.put_nowait(line)
 
             return asyncio.get_running_loop().time() - connected_at
         finally:
+            handler.cancel()
+            await asyncio.gather(handler, return_exceptions=True)
             await self._close_connection()
+
+    async def _process_lines(self, pending: asyncio.Queue[str]) -> None:
+        """پردازش به‌ترتیب خط‌های صف‌شده، بدون بلوکه‌کردن حلقهٔ خواندن سوکت."""
+        while True:
+            line = await pending.get()
+            try:
+                await self._handle_line(line)
+            except Exception as exc:
+                # یک پیام خراب نباید کل پردازش‌کننده را متوقف کند
+                log.error("خطا در پردازش خط IRC: %s", exc)
 
     async def _send(self, message: str) -> None:
         if self.writer:

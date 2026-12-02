@@ -1,7 +1,7 @@
 # 🤖 IRCbot — دستیار هوش مصنوعی عمومی با مدل‌های محلی (Ollama)
 
 [![CI](https://github.com/3punch/IRCbot/actions/workflows/ci.yml/badge.svg)](https://github.com/3punch/IRCbot/actions/workflows/ci.yml)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2ea44f.svg)](LICENSE)
 [![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 [![Ollama](https://img.shields.io/badge/Ollama-Local%20LLM-black?logo=ollama)](https://ollama.com)
@@ -70,7 +70,7 @@
 
 ## ❯ شروع سریع (اجرای لوکال روی کامپیوتر)
 
-۱. پایتون ۳.۱۰ یا بالاتر
+۱. پایتون ۳.۱۱ یا بالاتر (FastAPI/uvicorn جدید به ۳.۱۱ نیاز دارند)
 ۲. نصب [Ollama](https://ollama.com) روی سیستم یا سرور شما
 
 ### ۱) دریافت پروژه و ساخت محیط مجازی

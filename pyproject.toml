@@ -3,15 +3,15 @@ name = "ircbot"
 version = "1.0.0"
 description = "AI-Powered Telegram Bot with Advanced Local LLM (Ollama) and Multi-Turn Memory"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "3punch" }]
 keywords = ["telegram", "bot", "llm", "ollama", "qwen", "deepseek", "local-ai"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Framework :: AsyncIO",

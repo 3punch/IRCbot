@@ -28,8 +28,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350          # سقف قانونی گیت‌هاب اکشنز ۳۶۰ دقیقه است
     env:
-      # مدل متناسب با رم ۷ گیگابایت سرورهای رایگان گیت‌هاب (فارسی عالی، استدلال و کدنویسی قوی)
-      MODEL_NAME: qwen2.5:7b
+      # مدل پیش‌فرض پروژه: Qwen3-14B بدون سانسور (~۹ گیگابایت دانلود، کانتکست ۴۰K)
+      # روی رانر ۱۶ گیگی گیت‌هاب اجرا می‌شود؛ اگر رم کم آورد، همین خط را به
+      # huihui_ai/qwen3-abliterated:8b (حدود ۵ گیگابایت) تغییر دهید.
+      MODEL_NAME: huihui_ai/qwen3-abliterated:14b
       OLLAMA_HOST: http://127.0.0.1:11434
       OLLAMA_KEEP_ALIVE: 6h
       NUM_CTX: "4096"

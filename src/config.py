@@ -26,8 +26,8 @@ class Settings(BaseSettings):
     # آدرس سرویس Ollama
     ollama_host: str = Field(default="http://127.0.0.1:11434", alias="OLLAMA_HOST")
 
-    # مدل پیش‌فرض Ollama
-    model_name: str = Field(default="qwen2.5:14b", alias="MODEL_NAME")
+    # مدل پیش‌فرض Ollama: نسخهٔ بدون سانسور Qwen3-14B (حدود ۹ گیگابایت، کانتکست ۴۰K)
+    model_name: str = Field(default="huihui_ai/qwen3-abliterated:14b", alias="MODEL_NAME")
 
     # پارامترهای تولید متن
     temperature: float = Field(default=0.4, ge=0.0, le=2.0, alias="TEMPERATURE")

@@ -30,6 +30,13 @@ class IRCClient:
     # اتصالی که کمتر از این مدت دوام بیاورد «پایدار» حساب نمی‌شود و backoff صفر نمی‌شود
     RECONNECT_STABLE_SECONDS = 60.0
 
+    # سقف سخت خط در پروتکل IRC: ۵۱۲ بایت شامل CRLF
+    MAX_LINE_BYTES = 512
+    # جا برای پیشوندی که سرور هنگام بازپخش به خط اضافه می‌کند (:nick!ident@host)
+    SERVER_PREFIX_RESERVE = 64
+    # مکث بین خطوط پیاپی تا سرور آن را flood حساب نکند
+    SEND_DELAY = 0.5
+
     def __init__(self, settings: Settings, memory: MemoryManager):
         self.settings = settings
         self.memory = memory
@@ -144,16 +151,41 @@ class IRCClient:
             self.writer.write(f"{message}\r\n".encode())
             await self.writer.drain()
 
+    @staticmethod
+    def _split_by_bytes(text: str, limit: int) -> list[str]:
+        """تقسیم متن به تکه‌های حداکثر ``limit`` بایتی، بدون شکستن کاراکتر یونیکد."""
+        chunks: list[str] = []
+        current: list[str] = []
+        size = 0
+        for char in text:
+            char_size = len(char.encode("utf-8"))
+            if size + char_size > limit and current:
+                chunks.append("".join(current))
+                current = []
+                size = 0
+            current.append(char)
+            size += char_size
+        if current:
+            chunks.append("".join(current))
+        return chunks
+
     async def send_privmsg(self, target: str, message: str) -> None:
-        """ارسال پیام به کانال یا کاربر در IRC با محدودیت طول خط."""
+        """ارسال پیام به کانال یا کاربر، با تقسیم بر اساس بایت و سقف خط IRC.
+
+        سقف ۵۱۲ بایتی، طول کامل خط (پیشوند ``PRIVMSG <target> :`` و CRLF را هم
+        شامل می‌شود) را می‌سنجد؛ شمارش کاراکتری برای متن فارسی که هر کاراکترش ۲
+        بایت است سقف را رد می‌کرد و سرور خط را قطع یا پیام را رد می‌کرد.
+        """
+        overhead = len(f"PRIVMSG {target} :".encode()) + 2 + self.SERVER_PREFIX_RESERVE
+        limit = max(1, self.MAX_LINE_BYTES - overhead)
+
         for line in message.split("\n"):
             line = line.strip()
             if not line:
                 continue
-            # تقسیم خط‌های بسیار طولانی به ۴۰۰ کاراکتر
-            for i in range(0, len(line), 400):
-                await self._send(f"PRIVMSG {target} :{line[i : i + 400]}")
-                await asyncio.sleep(0.5)
+            for chunk in self._split_by_bytes(line, limit):
+                await self._send(f"PRIVMSG {target} :{chunk}")
+                await asyncio.sleep(self.SEND_DELAY)
 
     async def _handle_line(self, line: str) -> None:
         if not line:

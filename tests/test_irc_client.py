@@ -322,3 +322,58 @@ async def test_irc_processor_survives_failing_line(sample_settings, memory_manag
     worker.cancel()
     with pytest.raises(asyncio.CancelledError):
         await worker
+
+
+def _payload(line: str) -> str:
+    """متن پیام را از یک خط خروجی PRIVMSG جدا می‌کند."""
+    return line.split(" :", 1)[1]
+
+
+@pytest.mark.asyncio
+async def test_privmsg_keeps_every_line_within_irc_byte_limit(sample_settings, memory_manager):
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    client.SEND_DELAY = 0
+    client._send = AsyncMock()
+
+    message = "سلام دنیا " * 100  # متن فارسی: هر کاراکتر ۲ بایت
+    await client.send_privmsg("#ai-chat", message)
+
+    sent = [call.args[0] for call in client._send.call_args_list]
+    assert len(sent) > 1
+    # سقف واقعی شامل CRLF و پیشوند است، نه فقط متن
+    assert all(len(f"{line}\r\n".encode()) <= 512 for line in sent)
+    # هیچ کاراکتر فارسی نباید بین دو خط نصف شده باشد
+    assert all("\ufffd" not in _payload(line) for line in sent)
+    assert "".join(_payload(line) for line in sent) == message.strip()
+
+
+@pytest.mark.asyncio
+async def test_privmsg_line_budget_accounts_for_target_name(sample_settings, memory_manager):
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    client.SEND_DELAY = 0
+    client._send = AsyncMock()
+    message = "x" * 2000
+
+    await client.send_privmsg("#a", message)
+    short_payload = max(len(_payload(c.args[0]).encode()) for c in client._send.call_args_list)
+    assert all(len(f"{c.args[0]}\r\n".encode()) <= 512 for c in client._send.call_args_list)
+
+    client._send.reset_mock()
+    long_target = "#" + "y" * 100
+    await client.send_privmsg(long_target, message)
+    long_payload = max(len(_payload(c.args[0]).encode()) for c in client._send.call_args_list)
+
+    # target بلندتر جای کمتری برای متن می‌گذارد، ولی هر دو زیر سقف می‌مانند
+    assert long_payload < short_payload
+    assert all(len(f"{c.args[0]}\r\n".encode()) <= 512 for c in client._send.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_privmsg_sends_short_message_as_single_line(sample_settings, memory_manager):
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
+    client.SEND_DELAY = 0
+    client._send = AsyncMock()
+
+    await client.send_privmsg("#ai-chat", "درود")
+
+    client._send.assert_awaited_once_with("PRIVMSG #ai-chat :درود")

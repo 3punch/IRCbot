@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import io
 import logging
 import random
@@ -22,7 +23,7 @@ from telegram import (
     constants,
 )
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
+from telegram.error import BadRequest, NetworkError, RetryAfter
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -210,7 +211,11 @@ class TelegramLLMBot:
         return lock
 
     async def _call_with_retry(self, method: Any, **kwargs: Any) -> Any:
-        """فراخوانی متد Bot با صبر و تلاش دوباره در محدودیت نرخ یا خطای موقت شبکه."""
+        """فراخوانی متد Bot با صبر و تلاش دوباره در محدودیت نرخ یا خطای موقت شبکه.
+
+        خطاهای دائمی API (BadRequest) هرگز تلاش مجدد نمی‌شوند؛ تکرار درخواست یکسان
+        فقط زمان را تلف می‌کند و تحویل پاسخ را عقب می‌اندازد.
+        """
         for attempt in range(1, self.MAX_SEND_ATTEMPTS + 1):
             try:
                 return await method(**kwargs)
@@ -225,9 +230,12 @@ class TelegramLLMBot:
                     self.MAX_SEND_ATTEMPTS - 1,
                 )
                 await asyncio.sleep(wait)
-            except (TimedOut, NetworkError) as exc:
-                # قطعی موقت شبکه/تایم‌اوت نباید پیام را از دست بدهد
-                if attempt == self.MAX_SEND_ATTEMPTS:
+            except NetworkError as exc:
+                # نکتهٔ مهم: در PTB کلاس BadRequest زیرکلاس NetworkError است، اما خطای
+                # دائمی API محسوب می‌شود (متن نامعتبر، پیام/چت حذف‌شده، ربات مسدود و…)
+                # و تلاش دوباره روی همان درخواست بی‌فایده است. تنها قطعی موقت واقعی
+                # شبکه/تایم‌اوت شایستهٔ صبر و تلاش دوباره است.
+                if isinstance(exc, BadRequest) or attempt == self.MAX_SEND_ATTEMPTS:
                     raise
                 wait = float(attempt)
                 log.warning(
@@ -274,6 +282,26 @@ class TelegramLLMBot:
             log.info(
                 "ربات برای مدت %.0f دقیقه اجرا می‌شود و سپس جایش را به نوبت بعدی Actions می‌دهد.",
                 self.settings.run_duration_minutes,
+            )
+
+        # هویت ربات برای تشخیص منشن در گروه‌ها؛ لاگ شدن آن در شروع اجرا،
+        # عیب‌یابی «پاسخ ندادن ربات در گروه» را ساده می‌کند
+        try:
+            username = app.bot.username or ""
+        except Exception:  # noqa: BLE001 - هویت ربات هنوز کش نشده باشد
+            username = ""
+        if username:
+            log.info("🤖 ربات تلگرام به‌عنوان @%s فعال شد.", username)
+            log.info(
+                "👥 در گروه‌ها فقط با منشن @%s یا ریپلای روی پیام ربات پاسخ می‌دهد؛"
+                " اگر ربات به منشن پاسخ نمی‌دهد، Group Privacy را در BotFather بررسی کنید"
+                " (/mybots ← Bot Settings ← Group Privacy) یا ربات را ادمین گروه کنید.",
+                username,
+            )
+        else:
+            log.warning(
+                "⚠️ ربات نام کاربری (username) ندارد؛ منشن در گروه‌ها کار نمی‌کند."
+                " یک username از طریق BotFather تعیین کنید."
             )
 
     def build_application(self) -> Application:
@@ -837,6 +865,7 @@ class TelegramLLMBot:
         if is_group:
             is_reply_to_bot, has_mention = self._group_addressing(update, bot_username)
             if not (has_mention or is_reply_to_bot):
+                log.debug("پیام گروهی نادیده گرفته شد (بدون منشن/ریپلای): چت %s", chat_id)
                 return
 
         try:
@@ -969,6 +998,7 @@ class TelegramLLMBot:
 
             # اگر نه تگ شده و نه ریپلای روی ربات است، پیام گروه را نادیده بگیر
             if not (has_mention or is_reply_to_bot):
+                log.debug("پیام گروهی نادیده گرفته شد (بدون منشن/ریپلای): چت %s", chat_id)
                 return
 
             # پاک‌سازی تگ ربات از متن سوال کاربر (هرگز وقتی نام کاربری ربات خالی است؛
@@ -1095,6 +1125,7 @@ class TelegramLLMBot:
         if is_group:
             is_reply_to_bot, has_mention = self._group_addressing(update, bot_username)
             if not (has_mention or is_reply_to_bot):
+                log.debug("پیام گروهی نادیده گرفته شد (بدون منشن/ریپلای): چت %s", chat_id)
                 return
 
         name = document.file_name or "document.txt"
@@ -1161,6 +1192,7 @@ class TelegramLLMBot:
         if is_group:
             is_reply_to_bot, has_mention = self._group_addressing(update, bot_username)
             if not (has_mention or is_reply_to_bot):
+                log.debug("پیام گروهی نادیده گرفته شد (بدون منشن/ریپلای): چت %s", chat_id)
                 return
 
         # آخرین عکس فهرست، بزرگ‌ترین و باکیفیت‌ترین نسخهٔ است
@@ -1255,7 +1287,11 @@ class TelegramLLMBot:
             stream_meta: dict[str, Any] = {}
             started_at = loop.time()
 
-            async for delta in stream_generate(
+            # پیمایش جریان با نگهبان زمان (watchdog): هر تکه باید زودتر از
+            # stall_timeout برسد و کل تولید هم از total_timeout عبور نکند؛ در غیر
+            # این صورت جریان با خطای Timeout متوقف می‌شود تا چت هرگز روی
+            # «در حال تایپ» نامحدود نماند و قفل گفتگو آزاد شود
+            stream = stream_generate(
                 host=self.settings.ollama_host,
                 model=active_model,
                 messages=messages,
@@ -1269,21 +1305,46 @@ class TelegramLLMBot:
                 api_base_url=self.settings.api_base_url,
                 api_model=self.settings.api_model,
                 meta=stream_meta,
-            ):
-                received.append(delta)
-                if placeholder is None:
-                    continue
-                now = loop.time()
-                if now - last_edit_at < self.STREAM_EDIT_INTERVAL:
-                    continue
-                preview = strip_thinking_partial("".join(received))
-                # پیش‌نمایش نباید از سقف یک پیام عبور کند تا در پایان، متن نهایی
-                # دقیقاً جای همین پیام بنشیند و پیام اضافه‌ای برای کاربر ساخته نشود
-                if not preview or preview == last_preview or len(preview) > MAX_CHUNK_SIZE:
-                    continue
-                last_edit_at = now
-                last_preview = preview
-                await self._edit_message_safe(bot, chat_id, placeholder.message_id, preview)
+            )
+            stream_iter = stream.__aiter__()
+            stall_timeout = float(self.settings.stream_stall_timeout)
+            total_timeout = float(self.settings.stream_total_timeout)
+            try:
+                while True:
+                    if total_timeout > 0 and loop.time() - started_at >= total_timeout:
+                        raise OllamaTimeoutError(
+                            f"تولید پاسخ بیش از {int(total_timeout)} ثانیه طول کشید و برای "
+                            f"محافظت از گفتگو متوقف شد. پاسخ‌های ناقص حفظ شده‌اند."
+                        )
+                    try:
+                        delta = await asyncio.wait_for(
+                            stream_iter.__anext__(), timeout=stall_timeout
+                        )
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError:
+                        raise OllamaTimeoutError(
+                            f"مدل به مدت {int(stall_timeout)} ثانیه هیچ تکه‌ای از پاسخ تحویل"
+                            " نداد؛ جریان پاسخ متوقف شد."
+                        )
+                    received.append(delta)
+                    if placeholder is None:
+                        continue
+                    now = loop.time()
+                    if now - last_edit_at < self.STREAM_EDIT_INTERVAL:
+                        continue
+                    preview = strip_thinking_partial("".join(received))
+                    # پیش‌نمایش نباید از سقف یک پیام عبور کند تا در پایان، متن نهایی
+                    # دقیقاً جای همین پیام بنشیند و پیام اضافه‌ای برای کاربر ساخته نشود
+                    if not preview or preview == last_preview or len(preview) > MAX_CHUNK_SIZE:
+                        continue
+                    last_edit_at = now
+                    last_preview = preview
+                    await self._edit_message_safe(bot, chat_id, placeholder.message_id, preview)
+            finally:
+                # بستن صریح تولیدکننده تا اتصال HTTP جریانِ نیمه‌باز باقی نماند
+                with contextlib.suppress(Exception):
+                    await stream.aclose()
 
             thinking, answer = extract_thinking("".join(received))
             # Markdown خراب یا زائد مدل (عنوان ته‌مانده، خطوط سفیدِ اضافه) قبل از
@@ -1376,9 +1437,19 @@ class TelegramLLMBot:
                 )
             return
 
-        await self._edit_message_safe(
+        delivered = await self._edit_message_safe(
             bot, chat_id, placeholder.message_id, chunks[0], ParseMode.MARKDOWN
         )
+        if not delivered:
+            # تضمین تحویل: اگر ویرایش پیام پیش‌نمایش شکست بخورد (محدودیت نرخ،
+            # خطای شبکه و…) متن نهایی به‌صورت پیام جدید ارسال می‌شود تا کاربر
+            # هرگز روی «در حال فکر کردن…» بلاتکلیف نماند
+            log.warning("ویرایش پاسخ نهایی ناموفق بود؛ ارسال به‌صورت پیام جدید.")
+            await self._send_safe_message(
+                update,
+                chunks[0],
+                reply_to_message_id=(update.message.message_id if is_group else None),
+            )
         for chunk in chunks[1:]:
             await self._send_safe_message(update, chunk)
 
@@ -1407,9 +1478,12 @@ class TelegramLLMBot:
             return
 
         if placeholder is not None:
-            await self._edit_message_safe(
+            delivered = await self._edit_message_safe(
                 bot, chat_id, placeholder.message_id, err_msg, ParseMode.MARKDOWN
             )
+            if not delivered:
+                # همان منطق تضمین تحویل: خطا باید حتی با شکست ویرایش به کاربر برسد
+                await self._send_safe_message(update, err_msg)
         else:
             await self._send_safe_message(update, err_msg)
 
@@ -1507,8 +1581,13 @@ class TelegramLLMBot:
         message_id: int,
         text: str,
         parse_mode: str | None = None,
-    ) -> None:
-        """ویرایش پیام با شناسه آن؛ اگر Markdown نامعتبر باشد به متن ساده برمی‌گردد."""
+    ) -> bool:
+        """ویرایش پیام با شناسه آن؛ اگر Markdown نامعتبر باشد به متن ساده برمی‌گردد.
+
+        ``True`` یعنی متن قطعاً روی پیام نشسته (ویرایش موفق یا «تغییر نکرده»)؛
+        ``False`` یعنی هیچ متنی به کاربر نمایش داده نشده و فراخوان باید متن را
+        به‌صورت پیام جدید بفرستد تا کاربر روی پیام «در حال فکر کردن» نماند.
+        """
         try:
             await self._call_with_retry(
                 bot.edit_message_text,
@@ -1518,16 +1597,18 @@ class TelegramLLMBot:
                 parse_mode=parse_mode,
                 disable_web_page_preview=True,
             )
+            return True
         except BadRequest as exc:
             if "not modified" in str(exc).lower():
-                return
+                return True
             if parse_mode is not None:
                 log.warning("ویرایش پیام با Markdown ناموفق بود (%s)، تلاش با متن ساده...", exc)
-                await self._edit_message_safe(bot, chat_id, message_id, text, None)
-            else:
-                log.error("ویرایش پیام %s ناموفق بود: %s", message_id, exc)
+                return await self._edit_message_safe(bot, chat_id, message_id, text, None)
+            log.error("ویرایش پیام %s ناموفق بود: %s", message_id, exc)
+            return False
         except Exception as exc:
             log.error("خطا در ویرایش پیام: %s", exc)
+            return False
 
     async def _send_safe_message(
         self,
@@ -1555,6 +1636,9 @@ class TelegramLLMBot:
             )
         except BadRequest as e:
             log.warning("ارسال با Markdown با شکست مواجه شد (%s)، تلاش با متن ساده...", e)
+            # اگر پیام مرجعِ ریپلای حذف شده باشد، ارسال با همان ریپلای هم شکست می‌خورد؛
+            # در این حالت بدون ریپلای می‌فرستیم تا پاسخ هرگز گم نشود
+            fallback_reply_to = None if "reply" in str(e).lower() else reply_to_message_id
             try:
                 await self._call_with_retry(
                     bot.send_message,
@@ -1562,7 +1646,7 @@ class TelegramLLMBot:
                     text=text,
                     parse_mode=None,
                     reply_markup=reply_markup,
-                    reply_to_message_id=reply_to_message_id,
+                    reply_to_message_id=fallback_reply_to,
                     disable_web_page_preview=True,
                 )
             except Exception as final_e:

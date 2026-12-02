@@ -39,6 +39,13 @@ class Settings(BaseSettings):
     llm_timeout: int = Field(default=300, ge=10, le=1800, alias="LLM_TIMEOUT")
     ollama_keep_alive: str = Field(default="2h", alias="OLLAMA_KEEP_ALIVE")
 
+    # [پایدارسازی جریان پاسخ] اگر مدل در این مدت (ثانیه) هیچ تکه‌ای از پاسخ تحویل
+    # ندهد، جریان با پیام خطای روشن متوقف می‌شود تا چت روی «در حال تایپ» گیر نکند
+    stream_stall_timeout: int = Field(default=120, ge=15, le=1800, alias="STREAM_STALL_TIMEOUT")
+    # سقف کل مدت تولید پاسخ به ثانیه (۰ = بدون سقف)؛ محافظت در برابر مدل‌های بسیار
+    # کندی که جریان را «چک» و بی‌پایان ادامه می‌دهند و قفل چت را آزاد نمی‌کنند
+    stream_total_timeout: int = Field(default=600, ge=0, le=7200, alias="STREAM_TOTAL_TIMEOUT")
+
     # کلید اختیاری API ابری پرسرعت (مانند Groq یا OpenRouter برای سرعت زیر ثانیه)
     api_key: str = Field(default="", alias="API_KEY")
     api_base_url: str = Field(default="https://api.groq.com/openai/v1", alias="API_BASE_URL")

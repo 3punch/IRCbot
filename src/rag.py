@@ -55,6 +55,9 @@ STOPWORDS = frozenset(
         "چگونه",
         "چی",
         "چه",
+        "ها",
+        "می",
+        "نی",
         "the",
         "and",
         "for",
@@ -76,6 +79,18 @@ STOPWORDS = frozenset(
     }
 )
 
+# پسوند جمعِ رایج فارسی برای ریشه‌یابی سبک (کانتینرها → کانتینر)
+_PLURAL_SUFFIXES = ("هایی", "ها")
+
+
+def _light_stem(token: str) -> str:
+    """حذف پسوند جمعِ فارسی، فقط اگر ریشهٔ معناداری باقی بماند."""
+    for suffix in _PLURAL_SUFFIXES:
+        if token.endswith(suffix) and len(token) > len(suffix) + 2:
+            return token[: -len(suffix)]
+    return token
+
+
 # الگوی توکن: رشته‌ای از حروف (فارسی/عربی/لاتین) بدون رقم و زیرخط
 _TOKEN_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 
@@ -86,10 +101,10 @@ def normalize(text: str) -> str:
 
 
 def tokenize(text: str) -> list[str]:
-    """توکنایز به واژه‌های معنادار (حروف، بدون stopwords و تک‌حروفی‌ها)."""
+    """توکنایز به واژه‌های معنادار (حروف، بدون stopwords و تک‌حروفی‌ها) با ریشه‌یابی جمع."""
     normalized = normalize(text.lower())
     tokens = _TOKEN_RE.findall(normalized)
-    return [t for t in tokens if len(t) > 1 and t not in STOPWORDS]
+    return [_light_stem(t) for t in tokens if len(t) > 1 and t not in STOPWORDS]
 
 
 @dataclass

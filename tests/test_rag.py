@@ -20,6 +20,21 @@ def test_tokenize_drops_stopwords_and_short():
     assert "به" not in tokens
 
 
+def test_light_stem_matches_plural_to_singular():
+    # «کانتینرها» باید با پرسش «کانتینر» تطبیق یابد
+    assert "کانتینر" in tokenize("کانتینرها")
+    assert "کتاب" in tokenize("کتاب‌ها")
+    # واژه‌ای که «ها» بخشی از ریشه‌اش است دست‌نخورده می‌ماند
+    assert "بها" in tokenize("بها")
+
+
+def test_search_survives_plural_mismatch():
+    kb = KnowledgeBase(chunk_size=400)
+    kb.add_text("داکر کانتینرها را مدیریت می‌کند.", "داکر")
+    hits = kb.search("کانتینر", k=1)
+    assert hits and hits[0][0].source == "داکر"
+
+
 def test_add_text_chunks_and_counts():
     kb = KnowledgeBase(chunk_size=200)
     long_text = "پاراگراف بلند دربارهٔ پایتون. " * 40

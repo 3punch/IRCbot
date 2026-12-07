@@ -1,13 +1,11 @@
 """
-کنترل دسترسی ربات: allowlist کاربران/چت‌ها، تشخیص مالک و سهمیهٔ روزانهٔ هر کاربر.
+کنترل دسترسی ربات: allowlist کاربران/چت‌ها و تشخیص مالک.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
-from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from dataclasses import dataclass
 
 from src.config import Settings
 
@@ -74,46 +72,3 @@ class AccessPolicy:
 
     def is_owner(self, user_id: int | None) -> bool:
         return user_id is not None and user_id in self.owner_user_ids
-
-
-@dataclass
-class DailyQuota:
-    """سهمیهٔ روزانهٔ هر کاربر برای درخواست‌های مدل (صفر = بدون محدودیت)."""
-
-    limit: int = 0
-    clock: Callable[[], date] | None = None
-    _day: date | None = field(default=None, init=False, repr=False)
-    _used: dict[int, int] = field(default_factory=dict, init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        if self.clock is None:
-            self.clock = lambda: datetime.now(timezone.utc).date()
-
-    @property
-    def enabled(self) -> bool:
-        return self.limit > 0
-
-    def _rollover(self) -> None:
-        """با تغییر روز، شمارنده‌ها صفر می‌شوند."""
-        today = self.clock()
-        if today != self._day:
-            self._day = today
-            self._used.clear()
-
-    def remaining(self, user_id: int | None) -> int | None:
-        """سهمیهٔ باقی‌مانده کاربر (None یعنی نامحدود)."""
-        if not self.enabled or user_id is None:
-            return None
-        self._rollover()
-        return max(0, self.limit - self._used.get(user_id, 0))
-
-    def try_consume(self, user_id: int | None) -> bool:
-        """اگر سهمیه باقی باشد یک واحد مصرف می‌کند و True برمی‌گرداند."""
-        if not self.enabled or user_id is None:
-            return True
-        self._rollover()
-        used = self._used.get(user_id, 0)
-        if used >= self.limit:
-            return False
-        self._used[user_id] = used + 1
-        return True

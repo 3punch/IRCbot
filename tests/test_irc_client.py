@@ -474,29 +474,6 @@ async def test_irc_allowlist_blocks_unknown_nick(sample_settings, memory_manager
 
 
 @pytest.mark.asyncio
-async def test_irc_daily_quota_blocks_extra_messages(sample_settings, memory_manager):
-    client = IRCClient(
-        settings=sample_settings.model_copy(update={"daily_message_limit": 1}),
-        memory=memory_manager,
-    )
-    client.send_privmsg = AsyncMock()
-    nick = sample_settings.irc_nickname
-    line = f":alice!user@host PRIVMSG #ai-chat :{nick} سلام"
-
-    with patch("src.irc_client.chat_generate", new_callable=AsyncMock) as mock_gen:
-        mock_gen.return_value = ("درود!", None, {})
-        await client._handle_line(line)  # اولین پیام: مجاز
-        await client._handle_line(line)  # دومین پیام: سهمیه تمام است
-
-    mock_gen.assert_called_once()
-    last_reply = client.send_privmsg.call_args[0][1]
-    assert "سهمیهٔ روزانه" in last_reply
-    # دستورات رایگان (ریست) نباید سهمیه مصرف کنند و باید کار کنند
-    await client._handle_line(f":alice!user@host PRIVMSG #ai-chat :{nick} !reset")
-    assert "حافظه مکالمه پاک شد" in client.send_privmsg.call_args[0][1]
-
-
-@pytest.mark.asyncio
 async def test_irc_llm_error_pops_dangling_user_message(sample_settings, memory_manager):
     client = IRCClient(settings=sample_settings, memory=memory_manager)
     client.send_privmsg = AsyncMock()
@@ -529,14 +506,11 @@ async def test_privmsg_preserves_code_indentation(sample_settings, memory_manage
 async def test_irc_joke_command_is_instant_and_free(sample_settings, memory_manager):
     from src.jokes import JOKES
 
-    client = IRCClient(
-        settings=sample_settings.model_copy(update={"daily_message_limit": 1}),
-        memory=memory_manager,
-    )
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
     client.send_privmsg = AsyncMock()
     nick = sample_settings.irc_nickname
 
-    # !joke نباید مدل را صدا بزند و نباید سهمیه مصرف کند
+    # !joke نباید مدل را صدا بزند
     with patch("src.irc_client.chat_generate", new_callable=AsyncMock) as mock_gen:
         await client._handle_line(f":alice!user@host PRIVMSG #ai-chat :{nick} !joke")
         await client._handle_line(f":alice!user@host PRIVMSG #ai-chat :{nick} !joke")
@@ -547,8 +521,6 @@ async def test_irc_joke_command_is_instant_and_free(sample_settings, memory_mana
     assert all(any(j in r for j in JOKES) for r in replies)
     # دو جوک پیاپی نباید تکراری باشند
     assert replies[0] != replies[1]
-    # هنوز سهمیهٔ کامل دارد (جوک‌ها رایگان‌اند)
-    assert client.quota.remaining(IRCClient._chat_id_for("alice")) == 1
 
 
 @pytest.mark.asyncio
@@ -570,10 +542,7 @@ async def test_irc_tidies_messy_model_markdown(sample_settings, memory_manager):
 
 @pytest.mark.asyncio
 async def test_irc_memory_commands_are_free_and_instant(sample_settings, memory_manager):
-    client = IRCClient(
-        settings=sample_settings.model_copy(update={"daily_message_limit": 1}),
-        memory=memory_manager,
-    )
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
     client.send_privmsg = AsyncMock()
     nick = sample_settings.irc_nickname
     chat_id = IRCClient._chat_id_for("alice")
@@ -585,9 +554,8 @@ async def test_irc_memory_commands_are_free_and_instant(sample_settings, memory_
         await client._handle_line(f":alice!user@host PRIVMSG #ai-chat :{nick} !memories")
         await client._handle_line(f":alice!user@host PRIVMSG #ai-chat :{nick} !forget 1")
 
-    # این دستورهای حافظه نه مدل صدا می‌زنند نه سهمیه مصرف می‌کنند
+    # این دستورهای حافظه مدل را صدا نمی‌زنند
     mock_gen.assert_not_called()
-    assert client.quota.remaining(chat_id) == 1
     replies = [c.args[1] for c in client.send_privmsg.call_args_list]
     assert "قهوه‌خوارم" in replies[0]
     assert "1. من قهوه‌خوارم" in replies[1]
@@ -597,10 +565,7 @@ async def test_irc_memory_commands_are_free_and_instant(sample_settings, memory_
 
 @pytest.mark.asyncio
 async def test_irc_mood_command_is_free_and_changes_mood(sample_settings, memory_manager):
-    client = IRCClient(
-        settings=sample_settings.model_copy(update={"daily_message_limit": 1}),
-        memory=memory_manager,
-    )
+    client = IRCClient(settings=sample_settings, memory=memory_manager)
     client.send_privmsg = AsyncMock()
     nick = sample_settings.irc_nickname
     chat_id = IRCClient._chat_id_for("bob")
@@ -611,9 +576,8 @@ async def test_irc_mood_command_is_free_and_changes_mood(sample_settings, memory
         await client._handle_line(f":bob!user@host PRIVMSG #ai-chat :{nick} !mood bogus")
         await client._handle_line(f":bob!user@host PRIVMSG #ai-chat :{nick} !mood none")
 
-    # دستور مزاج نه مدل صدا می‌زند نه سهمیه مصرف می‌کند
+    # دستور مزاج مدل را صدا نمی‌زند
     mock_gen.assert_not_called()
-    assert client.quota.remaining(chat_id) == 1
     replies = [c.args[1] for c in client.send_privmsg.call_args_list]
     assert "مزاج‌ها" in replies[0]
     assert "شاعرانه" in replies[1]

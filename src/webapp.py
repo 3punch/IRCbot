@@ -387,7 +387,7 @@ def create_app(settings: Settings, memory: MemoryManager):
                         api_key=settings.api_key,
                         api_base_url=settings.api_base_url,
                         api_model=settings.api_model,
-                        timeout=min(settings.llm_timeout, 20),
+                        timeout=min(settings.llm_timeout, 20) or 20,
                     )
 
                 await summarize_conversation(

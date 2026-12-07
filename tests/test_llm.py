@@ -436,3 +436,11 @@ def test_to_openai_messages_passes_text_through():
 
     messages = [{"role": "user", "content": "سلام"}]
     assert _to_openai_messages(messages) == messages
+
+
+def test_client_timeout_zero_disables_read_deadline():
+    """مقدار ۰ برای LLM_TIMEOUT یعنی پاسخ‌خوانی بدون سقف زمانی."""
+    from src.llm import _client_timeout
+
+    assert _client_timeout(0).read is None
+    assert _client_timeout(300).read == 300.0

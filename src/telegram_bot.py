@@ -36,7 +36,7 @@ from telegram.ext import (
     filters,
 )
 
-from src.access import AccessPolicy, DailyQuota
+from src.access import AccessPolicy
 from src.audio import AudioError, synthesize_speech, transcribe_audio
 from src.config import Settings
 from src.formatter import (
@@ -188,9 +188,8 @@ class TelegramLLMBot:
         self._last_joke: str | None = None
         # پایگاه دانش RAG هر چت (ایندکس فایل‌ها + جست‌وجوی معنایی محلی)
         self.knowledge = KnowledgeStore(chunk_size=settings.rag_chunk_size)
-        # allowlist کاربران/چت‌ها، مالک ربات و سهمیهٔ روزانهٔ هر کاربر
+        # allowlist کاربران/چت‌ها و مالک ربات
         self.access = AccessPolicy.from_settings(settings)
-        self.quota = DailyQuota(limit=settings.daily_message_limit)
 
         if not self.access.restricted:
             log.warning(
@@ -859,15 +858,6 @@ class TelegramLLMBot:
         chat = update.effective_chat
         chat_id = chat.id
         is_group = chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
-        bot_username = context.bot.username or ""
-
-        # در گروه فقط با منشن صریح یا ریپلای روی پیام ربات پردازش می‌شود
-        if is_group:
-            is_reply_to_bot, has_mention = self._group_addressing(update, bot_username)
-            if not (has_mention or is_reply_to_bot):
-                log.debug("پیام گروهی نادیده گرفته شد (بدون منشن/ریپلای): چت %s", chat_id)
-                return
-
         try:
             telegram_file = await context.bot.get_file(voice.file_id)
             raw = bytes(await telegram_file.download_as_bytearray())
@@ -984,6 +974,9 @@ class TelegramLLMBot:
         chat_id = chat.id
         user = update.effective_user
         user_id = user.id if user else None
+        # پیام‌های سایر ربات‌ها نادیده گرفته می‌شوند تا حلقهٔ پاسخ‌دهی بین ربات‌ها شکل نگیرد
+        if getattr(user, "is_bot", False) is True:
+            return
         raw_text = update.message.text.strip()
         if not raw_text:
             return
@@ -992,14 +985,9 @@ class TelegramLLMBot:
         bot_user = context.bot
         bot_username = bot_user.username or ""
 
-        # در گروه‌ها: فقط زمانی پاسخ بده که ربات تگ (منشن) شده باشد یا به پیام ربات ریپلای شده باشد
+        # ربات در گروه‌ها به همهٔ پیام‌ها پاسخ می‌دهد؛ منشن فقط از متن پاک می‌شود
         if is_group:
-            is_reply_to_bot, has_mention = self._group_addressing(update, bot_username)
-
-            # اگر نه تگ شده و نه ریپلای روی ربات است، پیام گروه را نادیده بگیر
-            if not (has_mention or is_reply_to_bot):
-                log.debug("پیام گروهی نادیده گرفته شد (بدون منشن/ریپلای): چت %s", chat_id)
-                return
+            is_reply_to_bot, _ = self._group_addressing(update, bot_username)
 
             # پاک‌سازی تگ ربات از متن سوال کاربر (هرگز وقتی نام کاربری ربات خالی است؛
             # در غیر این صورت الگو «@\b» می‌شود و @ تمام منشن‌های متن را از بین می‌برد)
@@ -1010,6 +998,7 @@ class TelegramLLMBot:
             else:
                 user_text = raw_text
             if not user_text:
+                # پیام فقط شامل منشن یا ریپلای به ربات بوده است
                 if is_reply_to_bot:
                     user_text = "در مورد پیام بالا نظرت چیه؟"
                 else:
@@ -1062,19 +1051,7 @@ class TelegramLLMBot:
         images: list[str] | None = None,
         extra_context: str | None = None,
     ) -> None:
-        """اعمال سهمیه، قفل چت و فرستادن متن (و در صورت وجود تصویر) به مدل."""
-        # سهمیهٔ روزانه: هر پیام واقعی که به مدل می‌رود یک واحد مصرف می‌کند
-        if not self.quota.try_consume(user_id):
-            log.info("سهمیهٔ روزانهٔ کاربر %s تمام شد (چت %s).", user_id, chat_id)
-            await self._send_safe_message(
-                update,
-                "⛔ **سهمیهٔ روزانهٔ شما به پایان رسید.**\n"
-                f"حداکثر {self.settings.daily_message_limit} پیام در روز مجاز است؛ "
-                "فردا دوباره تلاش کنید.",
-                reply_to_message_id=update.message.message_id if is_group else None,
-            )
-            return
-
+        """قفل چت و فرستادن متن (و در صورت وجود تصویر) به مدل."""
         # پیام‌های هم‌زمان یک چت پشت سر هم پردازش می‌شوند تا چند فراخوانی موازی مدل
         # ساخته نشود و ترتیب پرسش/پاسخ در حافظه به‌هم نریزد
         async with self._lock_for(chat_id):
@@ -1118,16 +1095,6 @@ class TelegramLLMBot:
         chat = update.effective_chat
         chat_id = chat.id
         is_group = chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
-        bot_username = context.bot.username or ""
-
-        # در گروه فقط با منشن صریح یا ریپلای روی پیام ربات پردازش می‌شود
-        # تا ربات به هر فایلی که در گروه ارسال می‌شود پاسخ ندهد
-        if is_group:
-            is_reply_to_bot, has_mention = self._group_addressing(update, bot_username)
-            if not (has_mention or is_reply_to_bot):
-                log.debug("پیام گروهی نادیده گرفته شد (بدون منشن/ریپلای): چت %s", chat_id)
-                return
-
         name = document.file_name or "document.txt"
         if Path(name).suffix.lower() not in SUPPORTED_DOCUMENT_SUFFIXES:
             await self._send_safe_message(
@@ -1186,15 +1153,6 @@ class TelegramLLMBot:
         chat = update.effective_chat
         chat_id = chat.id
         is_group = chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
-        bot_username = context.bot.username or ""
-
-        # در گروه مثل فایل‌ها فقط با منشن صریح یا ریپلای روی پیام ربات پردازش می‌شود
-        if is_group:
-            is_reply_to_bot, has_mention = self._group_addressing(update, bot_username)
-            if not (has_mention or is_reply_to_bot):
-                log.debug("پیام گروهی نادیده گرفته شد (بدون منشن/ریپلای): چت %s", chat_id)
-                return
-
         # آخرین عکس فهرست، بزرگ‌ترین و باکیفیت‌ترین نسخهٔ است
         photo = photos[-1]
         if photo.file_size and photo.file_size > MAX_IMAGE_BYTES:
@@ -1530,7 +1488,7 @@ class TelegramLLMBot:
                     api_key=self.settings.api_key,
                     api_base_url=self.settings.api_base_url,
                     api_model=self.settings.api_model,
-                    timeout=min(self.settings.llm_timeout, 20),
+                    timeout=min(self.settings.llm_timeout, 20) or 20,
                 )
 
             await summarize_conversation(

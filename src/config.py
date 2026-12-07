@@ -36,7 +36,8 @@ class Settings(BaseSettings):
     top_p: float = Field(default=0.9, ge=0.0, le=1.0, alias="TOP_P")
     max_tokens: int = Field(default=2048, ge=64, le=32768, alias="MAX_TOKENS")
     num_ctx: int = Field(default=8192, ge=512, le=65536, alias="NUM_CTX")
-    llm_timeout: int = Field(default=300, ge=10, le=1800, alias="LLM_TIMEOUT")
+    # مهلت پاسخگویی مدل به ثانیه (۰ = بدون سقف زمانی؛ پاسخ هرچقدر طول بکشد کامل می‌شود)
+    llm_timeout: int = Field(default=0, ge=0, le=3600, alias="LLM_TIMEOUT")
     ollama_keep_alive: str = Field(default="2h", alias="OLLAMA_KEEP_ALIVE")
 
     # [پایدارسازی جریان پاسخ] اگر مدل در این مدت (ثانیه) هیچ تکه‌ای از پاسخ تحویل
@@ -44,7 +45,7 @@ class Settings(BaseSettings):
     stream_stall_timeout: int = Field(default=120, ge=15, le=1800, alias="STREAM_STALL_TIMEOUT")
     # سقف کل مدت تولید پاسخ به ثانیه (۰ = بدون سقف)؛ محافظت در برابر مدل‌های بسیار
     # کندی که جریان را «چک» و بی‌پایان ادامه می‌دهند و قفل چت را آزاد نمی‌کنند
-    stream_total_timeout: int = Field(default=600, ge=0, le=7200, alias="STREAM_TOTAL_TIMEOUT")
+    stream_total_timeout: int = Field(default=0, ge=0, le=7200, alias="STREAM_TOTAL_TIMEOUT")
 
     # کلید اختیاری API ابری پرسرعت (مانند Groq یا OpenRouter برای سرعت زیر ثانیه)
     api_key: str = Field(default="", alias="API_KEY")
@@ -78,8 +79,6 @@ class Settings(BaseSettings):
     # مالک(ان) ربات؛ /model و پرامپت سفارشی /persona فقط برای آن‌ها فعال است.
     # اگر خالی باشد، اعضای ALLOWED_USER_IDS مالک در نظر گرفته می‌شوند.
     owner_user_ids: str = Field(default="", alias="OWNER_USER_IDS")
-    # سقف پیام‌های هر کاربر در روز (صفر = بدون محدودیت)
-    daily_message_limit: int = Field(default=0, ge=0, alias="DAILY_MESSAGE_LIMIT")
 
     # پوشه وضعیت‌ها
     state_dir: str = Field(default=".state", alias="STATE_DIR")

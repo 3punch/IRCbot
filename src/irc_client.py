@@ -11,7 +11,7 @@ import re
 import ssl
 import zlib
 
-from src.access import DailyQuota, parse_nicks
+from src.access import parse_nicks
 from src.config import Settings
 from src.formatter import tidy_markdown
 from src.jokes import pick_joke
@@ -56,8 +56,6 @@ class IRCClient:
         self.nick = settings.irc_nickname
         # فهرست سفید نام‌های مستعار IRC (خالی = ربات برای همه باز است)
         self.allowed_nicks = parse_nicks(settings.irc_allowed_nicks)
-        # سهمیهٔ روزانه به‌ازای هر کاربر، مشابه ربات تلگرام
-        self.quota = DailyQuota(limit=settings.daily_message_limit)
         # سیگنال تکمیل ثبت‌نام روی سرور (دریافت 001)؛ برای هر اتصال جدید بازنشانی می‌شود
         self._registered = asyncio.Event()
         # با close() فعال می‌شود تا انتظار backoff فوراً قطع شود
@@ -414,14 +412,6 @@ class IRCClient:
         # ذکر بدون متن (مثلاً فقط «IRCAIBot:») نباید به مدل فرستاده شود
         if not clean_query:
             await self.send_privmsg(reply_target, f"{sender}: {EMPTY_QUERY_REPLY}")
-            return
-
-        # سهمیهٔ روزانه (مشابه ربات تلگرام)؛ پیش از مصرف، از دستورات رایگان گذشتیم
-        if not self.quota.try_consume(chat_id):
-            await self.send_privmsg(
-                reply_target,
-                f"{sender}: سهمیهٔ روزانهٔ شما به پایان رسیده است؛ فردا دوباره تلاش کنید.",
-            )
             return
 
         # ذخیره و دریافت پاسخ LLM

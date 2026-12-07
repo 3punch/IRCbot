@@ -102,7 +102,9 @@ async def test_handle_callback_persona(sample_settings, memory_manager):
 
 
 @pytest.mark.asyncio
-async def test_group_message_ignored_without_tag(sample_settings, memory_manager):
+async def test_group_message_answered_without_tag(sample_settings, memory_manager):
+    from unittest.mock import patch
+
     from telegram import constants
 
     bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
@@ -111,9 +113,11 @@ async def test_group_message_ignored_without_tag(sample_settings, memory_manager
     update = MagicMock()
     update.effective_chat.id = chat_id
     update.effective_chat.type = constants.ChatType.GROUP
+    update.message.message_id = 7
     update.message.text = "سلام بچه‌ها امروز هوا چطوره؟"
     update.message.reply_to_message = None
     update.message.entities = []
+    update.message.caption_entities = []
 
     mock_bot = AsyncMock()
     mock_bot.id = 9999
@@ -122,10 +126,17 @@ async def test_group_message_ignored_without_tag(sample_settings, memory_manager
     context = MagicMock()
     context.bot = mock_bot
 
-    await bot.handle_text_message(update, context)
+    async def fake_stream(**kwargs):
+        yield "هوا آفتابی است."
 
-    # Bot should NOT send any message because it was not tagged
-    mock_bot.send_message.assert_not_called()
+    with patch(
+        "src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream()
+    ) as mock_stream:
+        await bot.handle_text_message(update, context)
+
+    # ربات در گروه‌ها بدون منشن هم پاسخ می‌دهد
+    mock_stream.assert_called_once()
+    assert memory_manager.get_stats(chat_id)["messages_count"] == 2
 
 
 @pytest.mark.asyncio
@@ -437,32 +448,6 @@ async def test_model_callback_is_owner_only(sample_settings, memory_manager):
     query.answer.assert_awaited_once_with(OWNER_ONLY_MESSAGE, show_alert=True)
     mock_bot.edit_message_text.assert_not_called()
     assert memory_manager.get_model(1234, "default") == "default"
-
-
-@pytest.mark.asyncio
-async def test_daily_quota_blocks_extra_messages(sample_settings, memory_manager):
-    from unittest.mock import patch
-
-    bot = TelegramLLMBot(
-        settings=sample_settings.model_copy(update={"daily_message_limit": 1}),
-        memory=memory_manager,
-    )
-    context = MagicMock()
-
-    async def fake_stream(**kwargs):
-        yield "پاسخ"
-
-    first, _ = _private_update(chat_id=909, user_id=707, message_id=1, text="اول")
-    second, second_bot = _private_update(chat_id=909, user_id=707, message_id=2, text="دوم")
-
-    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream()):
-        await bot.handle_text_message(first, context)
-        await bot.handle_text_message(second, context)
-
-    # پیام اول به مدل رفت و دومی به‌خاطر سهمیه رد شد (حافظه دست‌نخورده ماند)
-    assert memory_manager.get_stats(909)["messages_count"] == 2
-    second_bot.edit_message_text.assert_not_called()
-    assert "سهمیهٔ روزانه" in second_bot.send_message.call_args[1]["text"]
 
 
 @pytest.mark.asyncio

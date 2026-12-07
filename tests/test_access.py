@@ -1,6 +1,4 @@
-from datetime import date
-
-from src.access import AccessPolicy, DailyQuota, parse_ids
+from src.access import AccessPolicy, parse_ids
 from src.config import Settings
 
 
@@ -41,29 +39,3 @@ def test_policy_owner_falls_back_to_allowlist():
     )
     assert explicit.is_owner(9) is True
     assert explicit.is_owner(7) is False
-
-
-def test_quota_blocks_after_limit_and_is_per_user():
-    quota = DailyQuota(limit=2)
-    assert quota.try_consume(1) is True
-    assert quota.try_consume(1) is True
-    assert quota.try_consume(1) is False
-    assert quota.remaining(1) == 0
-    # سهمیهٔ یک کاربر نباید سهمیهٔ کاربر دیگر را مصرف کند
-    assert quota.try_consume(2) is True
-
-
-def test_quota_resets_on_new_day():
-    today = [date(2026, 12, 2)]
-    quota = DailyQuota(limit=1, clock=lambda: today[0])
-    assert quota.try_consume(5) is True
-    assert quota.try_consume(5) is False
-
-    today[0] = date(2026, 12, 3)
-    assert quota.try_consume(5) is True
-
-
-def test_quota_with_zero_limit_is_unlimited():
-    quota = DailyQuota(limit=0)
-    assert quota.try_consume(42) is True
-    assert quota.remaining(42) is None

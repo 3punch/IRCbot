@@ -36,6 +36,17 @@ class OllamaTimeoutError(LLMError):
     """خطای پایان مهلت پاسخگویی مدل."""
 
 
+def _client_timeout(timeout: float, connect: float = 10.0) -> httpx.Timeout:
+    """مهلت‌های HTTP؛ مقدار صفر یا منفی یعنی خواندن پاسخ بدون سقف زمانی."""
+    read = float(timeout) if timeout and timeout > 0 else None
+    return httpx.Timeout(connect=connect, read=read, write=10.0, pool=10.0)
+
+
+def _api_timeout(timeout: float) -> float:
+    """مهلت API ابری؛ در حالت بدون سقف (۰) یک مهلت متعارفی برای ابر می‌گذاریم."""
+    return min(float(timeout), 60.0) if timeout and timeout > 0 else 60.0
+
+
 def extract_thinking(raw_text: str) -> tuple[str | None, str]:
     """
     تفکیک بخش فکر کردن مدل (<think>...</think>) از پاسخ نهایی.
@@ -184,8 +195,7 @@ async def _stream_chat(
     meta: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
     """درخواست جریانی به endpoint و تحویل تکه‌های متن با پارسر مربوطه."""
-    client_timeout = httpx.Timeout(connect=10.0, read=float(timeout), write=10.0, pool=10.0)
-    async with httpx.AsyncClient(timeout=client_timeout) as client:
+    async with httpx.AsyncClient(timeout=_client_timeout(timeout)) as client:
         async with client.stream("POST", url, json=payload, headers=headers) as res:
             if res.status_code == 404 and missing_model:
                 await res.aread()
@@ -329,7 +339,7 @@ async def stream_generate(
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                timeout=min(timeout, 60),
+                timeout=_api_timeout(timeout),
                 meta=meta,
             ):
                 started = True
@@ -422,8 +432,7 @@ async def chat_generate_api(
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    client_timeout = httpx.Timeout(connect=10.0, read=float(timeout), write=10.0, pool=10.0)
-    async with httpx.AsyncClient(timeout=client_timeout) as client:
+    async with httpx.AsyncClient(timeout=_client_timeout(timeout)) as client:
         res = await client.post(url, json=payload, headers=headers)
         if res.status_code != 200:
             raise LLMError(f"خطا در فراخوانی API ابری (کد {res.status_code}): {res.text}")
@@ -468,7 +477,7 @@ async def chat_generate(
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                timeout=min(timeout, 60),
+                timeout=_api_timeout(timeout),
             )
         except Exception as exc:
             log.warning("فراخوانی API ابری ناموفق بود (%s)؛ انتقال به Ollama محلی...", exc)

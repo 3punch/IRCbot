@@ -102,7 +102,7 @@ async def test_handle_callback_persona(sample_settings, memory_manager):
 
 
 @pytest.mark.asyncio
-async def test_group_message_answered_without_tag(sample_settings, memory_manager):
+async def test_group_message_without_tag_or_reply_is_ignored(sample_settings, memory_manager):
     from unittest.mock import patch
 
     from telegram import constants
@@ -126,17 +126,60 @@ async def test_group_message_answered_without_tag(sample_settings, memory_manage
     context = MagicMock()
     context.bot = mock_bot
 
-    async def fake_stream(**kwargs):
-        yield "هوا آفتابی است."
-
-    with patch(
-        "src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream()
-    ) as mock_stream:
+    with patch("src.telegram_bot.stream_generate") as mock_stream:
         await bot.handle_text_message(update, context)
 
-    # ربات در گروه‌ها بدون منشن هم پاسخ می‌دهد
-    mock_stream.assert_called_once()
+    mock_stream.assert_not_called()
+    assert memory_manager.get_stats(chat_id)["messages_count"] == 0
+    mock_bot.send_message.assert_not_called()
+    mock_bot.set_message_reaction.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_group_reply_to_bot_is_answered_without_mention(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = -1001234000
+    update, context, mock_bot = _group_update_mock(chat_id, 91, "این پیام قبلی یعنی چی؟")
+    update.message.reply_to_message = MagicMock()
+    update.message.reply_to_message.from_user.id = mock_bot.id
+
+    async def fake_stream(**kwargs):
+        yield "توضیح پیام قبلی"
+
+    placeholder = MagicMock()
+    placeholder.message_id = 92
+    mock_bot.send_message.return_value = placeholder
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream()):
+        await bot.handle_text_message(update, context)
+
+    assert mock_bot.edit_message_text.await_count >= 1
     assert memory_manager.get_stats(chat_id)["messages_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_group_photo_without_tag_is_ignored_before_download(sample_settings, memory_manager):
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update = MagicMock()
+    update.effective_chat.id = -1001234001
+    update.effective_chat.type = "supergroup"
+    update.message.photo = [MagicMock(file_id="photo-id")]
+    update.message.text = None
+    update.message.caption = "عکس"
+    update.message.caption_entities = []
+    update.message.reply_to_message = None
+    mock_bot = AsyncMock()
+    mock_bot.id = 9999
+    mock_bot.username = "testbot"
+    update.get_bot.return_value = mock_bot
+    context = MagicMock()
+    context.bot = mock_bot
+
+    await bot.handle_photo(update, context)
+
+    mock_bot.get_file.assert_not_awaited()
+    mock_bot.set_message_reaction.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1033,7 +1076,10 @@ async def test_react_applies_eyes_and_check_on_success(sample_settings, memory_m
     reactions = [
         call.kwargs["reaction"][0] for call in mock_bot.set_message_reaction.await_args_list
     ]
-    assert reactions == ["👀", "✅"]
+    assert len(reactions) == 2
+    assert reactions[0] in {"👀", "🤔", "💡", "😮"}
+    assert reactions[1] in {"👍", "❤️", "🔥", "😂", "🎉", "🙏"}
+    assert reactions[0] != reactions[1]
 
 
 @pytest.mark.asyncio

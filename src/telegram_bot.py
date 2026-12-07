@@ -858,6 +858,8 @@ class TelegramLLMBot:
         chat = update.effective_chat
         chat_id = chat.id
         is_group = chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
+        if is_group and not self._group_message_is_addressed(update, context):
+            return
         try:
             telegram_file = await context.bot.get_file(voice.file_id)
             raw = bytes(await telegram_file.download_as_bytearray())
@@ -985,18 +987,14 @@ class TelegramLLMBot:
         bot_user = context.bot
         bot_username = bot_user.username or ""
 
-        # ربات در گروه‌ها به همهٔ پیام‌ها پاسخ می‌دهد؛ منشن فقط از متن پاک می‌شود
+        # در گروه فقط پیام خطاب‌شده به ربات (منشن یا ریپلای روی پیام ربات) پردازش شود.
+        # پاسخ‌دادن به همهٔ پیام‌ها مزاحم گروه است و حافظهٔ مشترک چت را آلوده می‌کند.
         if is_group:
-            is_reply_to_bot, _ = self._group_addressing(update, bot_username)
+            is_reply_to_bot, has_mention = self._group_addressing(update, bot_username)
+            if not (is_reply_to_bot or has_mention):
+                return
 
-            # پاک‌سازی تگ ربات از متن سوال کاربر (هرگز وقتی نام کاربری ربات خالی است؛
-            # در غیر این صورت الگو «@\b» می‌شود و @ تمام منشن‌های متن را از بین می‌برد)
-            if bot_username:
-                user_text = re.sub(
-                    rf"@{re.escape(bot_username)}\b", "", raw_text, flags=re.IGNORECASE
-                ).strip()
-            else:
-                user_text = raw_text
+            user_text = self._strip_bot_mention(raw_text, bot_username)
             if not user_text:
                 # پیام فقط شامل منشن یا ریپلای به ربات بوده است
                 if is_reply_to_bot:
@@ -1032,13 +1030,61 @@ class TelegramLLMBot:
             bot_username and re.search(rf"@{re.escape(bot_username)}\b", text, re.IGNORECASE)
         )
         if not has_mention:
+            bot_user = update.get_bot()
             for entity in message.entities or message.caption_entities or ():
-                if entity.type == constants.MessageEntityType.MENTION:
+                if (
+                    entity.type == constants.MessageEntityType.TEXT_MENTION
+                    and getattr(getattr(entity, "user", None), "id", None) == bot_user.id
+                ):
+                    has_mention = True
+                    break
+                if entity.type == constants.MessageEntityType.MENTION and bot_username:
+                    # entity.offset در Bot API با UTF-16 شمرده می‌شود؛ regex بالا
+                    # برای @username دقیق‌تر است، این شاخه فقط بررسیِ محافظتی است.
                     mention = text[entity.offset : entity.offset + entity.length]
-                    if bot_username and mention.lstrip("@").lower() == bot_username.lower():
+                    if mention.lstrip("@").lower() == bot_username.lower():
                         has_mention = True
                         break
         return is_reply_to_bot, has_mention
+
+    @staticmethod
+    def _strip_bot_mention(text: str, bot_username: str) -> str:
+        """حذف فقط منشن همین ربات؛ اشاره به ربات‌های دیگر دست‌نخورده می‌ماند."""
+        if not bot_username:
+            return text.strip()
+        return re.sub(
+            rf"@{re.escape(bot_username)}(?=$|[^\w])", "", text, flags=re.IGNORECASE
+        ).strip()
+
+    def _group_message_is_addressed(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> bool:
+        """در گروه، پیام متنی/رسانه‌ای باید منشن یا ریپلای به خود ربات داشته باشد."""
+        message = update.message
+        if message is None:
+            return False
+        username = getattr(context.bot, "username", "") or ""
+        is_reply, has_mention = self._group_addressing(update, username)
+        return is_reply or has_mention
+
+    @staticmethod
+    def _reaction_for_message(text: str, stage: str, exclude: str | None = None) -> str:
+        """انتخاب ری‌اکشن متنوع؛ ری‌اکشن آغاز و پایان عمداً از دو مجموعه‌اند."""
+        lowered = text.lower()
+        if stage == "start":
+            reactions = ["👀", "🤔", "💡", "😮"]
+            if any(word in lowered for word in ("چرا", "چطور", "چیه", "چیست", "؟", "?")):
+                reactions = ["🤔", "👀", "💡"]
+        elif stage == "error":
+            reactions = ["😕", "⚠️", "❌"]
+        else:
+            reactions = ["👍", "❤️", "🔥", "😂", "🎉", "🙏"]
+            if any(word in lowered for word in ("ممنون", "مرسی", "متشکر", "thanks")):
+                reactions = ["❤️", "🙏", "👍"]
+            elif any(word in lowered for word in ("خنده", "جوک", "😂", "بامزه")):
+                reactions = ["😂", "🎉", "🔥"]
+        choices = [emoji for emoji in reactions if emoji != exclude]
+        return random.choice(choices or reactions)
 
     async def _reply_to_text(
         self,
@@ -1056,7 +1102,8 @@ class TelegramLLMBot:
         # ساخته نشود و ترتیب پرسش/پاسخ در حافظه به‌هم نریزد
         async with self._lock_for(chat_id):
             # ری‌اکشن «دیدم!» به پیام کاربر؛ نشانهٔ زندهٔ شروع پردازش
-            await self._react(update, "👀")
+            start_reaction = self._reaction_for_message(user_text, "start")
+            await self._react(update, start_reaction)
             self.memory.add_user_message(chat_id, user_text)
             messages = self.memory.get_messages_for_llm(chat_id)
             if extra_context:
@@ -1095,6 +1142,8 @@ class TelegramLLMBot:
         chat = update.effective_chat
         chat_id = chat.id
         is_group = chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
+        if is_group and not self._group_message_is_addressed(update, context):
+            return
         name = document.file_name or "document.txt"
         if Path(name).suffix.lower() not in SUPPORTED_DOCUMENT_SUFFIXES:
             await self._send_safe_message(
@@ -1128,7 +1177,8 @@ class TelegramLLMBot:
         if self.settings.rag_enabled:
             self.knowledge.get(chat_id).add_text(text, name)
 
-        question = (message.caption or "").strip() or "این فایل را تحلیل کن و نکات مهمش را بگو."
+        caption = self._strip_bot_mention(message.caption or "", context.bot.username or "")
+        question = caption or "این فایل را تحلیل کن و نکات مهمش را بگو."
         file_block = f"📎 فایل «{name}»:\n```\n{text}\n```"
         if truncated:
             file_block += "\n(بخشی از فایل به‌خاطر طول زیاد ارسال شده است.)"
@@ -1153,6 +1203,8 @@ class TelegramLLMBot:
         chat = update.effective_chat
         chat_id = chat.id
         is_group = chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
+        if is_group and not self._group_message_is_addressed(update, context):
+            return
         # آخرین عکس فهرست، بزرگ‌ترین و باکیفیت‌ترین نسخهٔ است
         photo = photos[-1]
         if photo.file_size and photo.file_size > MAX_IMAGE_BYTES:
@@ -1168,9 +1220,8 @@ class TelegramLLMBot:
             return
 
         image_b64 = base64.b64encode(raw).decode("ascii")
-        question = (
-            message.caption or ""
-        ).strip() or "این عکس را با دقت ببین و توصیفش کن و هر نکتهٔ جالبی در آن دیدی بگو."
+        caption = self._strip_bot_mention(message.caption or "", context.bot.username or "")
+        question = caption or "این عکس را با دقت ببین و توصیفش کن و هر نکتهٔ جالبی در آن دیدی بگو."
 
         user = update.effective_user
         await self._reply_to_text(
@@ -1227,12 +1278,18 @@ class TelegramLLMBot:
         # ثبت تکراری یا واگرد اشتباه روی تاریخچه انجام نشود
         turn_state = {"assistant_saved": False}
 
+        reaction_text = (
+            (update.message.text or update.message.caption or "")
+            if update.message is not None
+            else ""
+        )
+
         async def fail(err_msg: str) -> None:
             await self._handle_stream_error(
                 update, bot, chat_id, placeholder, is_group, received, err_msg
             )
             self._reconcile_failed_turn(chat_id, received, turn_state["assistant_saved"])
-            await self._react(update, "❌")
+            await self._react(update, self._reaction_for_message(reaction_text, "error"))
 
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(self._typing_loop(context, chat_id, stop_typing))
@@ -1331,7 +1388,14 @@ class TelegramLLMBot:
                     full_reply += f"\n\n⚡ **حدود {tokens_per_sec:.1f} توکن بر ثانیه**"
 
             await self._finalize_reply(update, bot, chat_id, placeholder, is_group, full_reply)
-            await self._react(update, "✅")
+            await self._react(
+                update,
+                self._reaction_for_message(
+                    reaction_text,
+                    "success",
+                    exclude=self._reaction_for_message(reaction_text, "start"),
+                ),
+            )
             # خلاصه‌سازی خودکار تاریخچهٔ بلند (هرگز جریان پاسخ را نمی‌شکند)
             if self.settings.auto_summarize:
                 await self._maybe_summarize(chat_id)
@@ -1371,7 +1435,10 @@ class TelegramLLMBot:
 
         finally:
             stop_typing.set()
-            await typing_task
+            # cancel task too: a hanging Telegram request must not keep handler/typing alive
+            typing_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await typing_task
 
     async def _finalize_reply(
         self,

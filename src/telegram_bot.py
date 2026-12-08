@@ -59,6 +59,14 @@ from src.llm import (
 from src.memory import MAX_FACTS_PER_SESSION, MemoryManager
 from src.moods import get_mood, list_moods, random_mood
 from src.personas import get_persona, list_personas
+from src.quiz import (
+    QUIZ_CATEGORIES,
+    AnswerOutcome,
+    QuizEngine,
+    QuizRound,
+    normalize_category,
+    to_persian_digits,
+)
 from src.rag import KnowledgeStore
 from src.summarizer import llm_summarize_with, summarize_conversation
 
@@ -113,6 +121,41 @@ THINKING_PLACEHOLDERS = (
     "🧠 دارم به عمیق‌ترین لایه‌های ذهنم نگاه می‌کنم…",
     "🔮 کرهٔ بلورین در حال چرخش…",
     "☕ یه قهوه الکی می‌خورم و فکر می‌کنم…",
+)
+
+# ─────────────────────────────── مسابقهٔ دانش ───────────────────────────────
+# ایموجی شماره‌گذاری گزینه‌ها؛ با آن callback_data (فقط شمارهٔ گزینه) کوتاه می‌ماند
+QUIZ_OPTION_EMOJI = ("1️⃣", "2️⃣", "3️⃣", "4️⃣")
+
+# فاصلهٔ به‌روزرسانی تایمر زندهٔ مسابقه (ثانیه)
+QUIZ_TICK_SECONDS = 5.0
+# حداقل فاصله بین دو ویرایش متنِ یک دور (محدودیت نرخ ویرایش تلگرام)
+QUIZ_MIN_REFRESH = 1.0
+# سقف تعداد پرسشی که در یک مسابقه پرسیده می‌شود
+QUIZ_MAX_LENGTH = 20
+
+QUIZ_TITLE = "🧠 مسابقهٔ دانش IRCbot"
+
+# واکنش بامزه به پاسخ نادرست (روایتِ بازی!)
+QUIZ_WRONG_REPLIES = (
+    "{name} گفت {choice} 😬 نزدیک بود، ولی نه!",
+    "{name} با اطمینان تمام {choice} رو زد 💀 اشتباه بود رفیق!",
+    "{name} رفت سراغ {choice}… و تلگرام سکوت کرد 🗿",
+    "{name} زد {choice}؛ داور می‌گه نه ✋😂",
+)
+
+# واکنش به پاسخ درست، بر اساس امتیاز کسب‌شده
+QUIZ_CORRECT_REPLIES = (
+    "🎯 **{name} درست زد!** +{points} امتیاز",
+    "⚡ **{name} مثل برق جواب داد!** +{points} امتیاز",
+    "🔥 **{name} ترکوند!** +{points} امتیاز",
+)
+
+# جملهٔ پایانی جمع‌بندی مسابقه
+QUIZ_END_FOOTERS = (
+    "🏆 دفعهٔ بعد هم می‌بینمتون؛ رکوردها ثبت شد!",
+    "📈 جدول امتیازها همیشه با `/quiz top` در دسترسه.",
+    "🎬 پایان پردهٔ اول؛ پردهٔ بعد `/quiz`!",
 )
 
 # پسوندهای متنی قابل ارسال به مدل و سقف حجم فایل
@@ -188,6 +231,16 @@ class TelegramLLMBot:
         self._last_joke: str | None = None
         # پایگاه دانش RAG هر چت (ایندکس فایل‌ها + جست‌وجوی معنایی محلی)
         self.knowledge = KnowledgeStore(chunk_size=settings.rag_chunk_size)
+        # موتور مسابقهٔ دانش: بانک پرسش + جدول امتیاز ماندگار (کاملاً محلی)
+        self.quiz = QuizEngine(
+            state_dir=settings.state_dir,
+            round_seconds=settings.quiz_round_seconds,
+            questions_per_match=settings.quiz_questions,
+        )
+        # تسک تایمر هر چت و متنِ آخرین نمایش هر دور (برای ویرایش کم‌هزینه)
+        self._quiz_timers: dict[int, asyncio.Task] = {}
+        self._quiz_state: dict[int, dict[str, Any]] = {}
+        self._quiz_lock = asyncio.Lock()
         # allowlist کاربران/چت‌ها و مالک ربات
         self.access = AccessPolicy.from_settings(settings)
 
@@ -333,6 +386,7 @@ class TelegramLLMBot:
         app.add_handler(CommandHandler("tts", self.cmd_tts))
         app.add_handler(CommandHandler("recall", self.cmd_recall))
         app.add_handler(CommandHandler("knowledge", self.cmd_knowledge))
+        app.add_handler(CommandHandler("quiz", self.cmd_quiz))
 
         # ثبت رویداد دکمه‌های شیشه‌ای
         app.add_handler(CallbackQueryHandler(self.handle_callback))
@@ -391,6 +445,10 @@ class TelegramLLMBot:
                 InlineKeyboardButton("📊 وضعیت حافظه", callback_data="btn_stats"),
             ],
             [
+                InlineKeyboardButton("🧠 مسابقهٔ دانش", callback_data="quiz_start"),
+                InlineKeyboardButton("🏆 جدول امتیاز", callback_data="quiz_top"),
+            ],
+            [
                 InlineKeyboardButton("📖 راهنمای دستورات", callback_data="btn_help"),
             ],
         ]
@@ -434,6 +492,8 @@ class TelegramLLMBot:
             "• `/knowledge` : وضعیت پایگاه دانش؛ پاک‌سازی با `clear`\n"
             "• `/tts متن` : خواندن متن به‌صورت پیام صوتی 🔊 (نیازمند API_KEY)\n"
             "• `/joke` : یک جوک تازه و بی‌استرس! 😂\n"
+            "• `/quiz` : مسابقهٔ دانش چهارگزینه‌ای با تایمر و جدول امتیاز 🧠\n"
+            "  (`/quiz science` · `/quiz top` · `/quiz stop`)\n"
             "• `/help` : نمایش همین راهنما\n\n"
             "📎 یک فایل متنی (txt، md، py، json، csv و…) هم می‌توانید بفرستید تا \n"
             "دربارهٔ محتوایش پاسخ بدهم — خودکار برای `/recall` ایندکس می‌شود.\n"
@@ -847,6 +907,496 @@ class TelegramLLMBot:
         lines.append("با `/recall پرسش` از آن بپرس؛ پاک‌سازی با `/knowledge clear`.")
         await self._send_safe_message(update, "\n".join(lines))
 
+    # ---------------------------------------------------------------- مسابقهٔ دانش
+
+    async def cmd_quiz(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """مسابقهٔ دانش: شروع، انتخاب دسته/طول، جدول امتیاز و توقف.
+
+        منطق بازی در ``src.quiz`` است؛ این‌جا فقط نمایش تلگرام و تایمر مدیریت
+        می‌شود. ``callback_data`` گزینه‌ها کوتاه است (``quiz:a:2``) و شناسهٔ دور
+        ندارد؛ بنابراین دکمهٔ پرسشِ بسته‌شده خودکار «این پرسش بسته شده» می‌دهد
+        و امتیاز تکراری هرگز ثبت نمی‌شود.
+        """
+        chat = update.effective_chat
+        chat_id = chat.id
+        args = context.args or []
+        command = (args[0] or "").strip().lower() if args else "start"
+
+        if command in ("stop", "end", "پایان", "توقف", "خروج"):
+            match = self.quiz.stop_match(chat_id)
+            await self._stop_quiz_timer(chat_id)
+            self._quiz_state.pop(chat_id, None)
+            if match is None:
+                await self._send_safe_message(
+                    update, "🤷 مسابقه‌ای در جریان نیست؛ برای شروع `/quiz` را بزنید."
+                )
+                return
+            summary = self.quiz.match_summary(chat_id)
+            await self._send_safe_message(
+                update,
+                "⏹ **مسابقهٔ دانش پایان یافت.**\n\n" + self._quiz_summary_text(summary),
+            )
+            return
+
+        if command in ("top", "leaderboard", "جدول", "رتبه", "امتیاز"):
+            await self._send_safe_message(update, self._quiz_leaderboard_text(chat_id))
+            return
+
+        if command in ("help", "راهنما"):
+            await self._send_safe_message(update, self._quiz_help_text())
+            return
+
+        category: str | None = None
+        length: int | None = None
+        if command not in ("start", "new", "شروع", "جدید"):
+            # می‌توان چند آرگومان داد: /quiz science 10  یا  /quiz 10
+            for token in args:
+                token = token.strip().lower()
+                if token.isdigit():
+                    length = max(1, min(QUIZ_MAX_LENGTH, int(token)))
+                    continue
+                resolved = normalize_category(token)
+                if resolved is None:
+                    await self._send_safe_message(
+                        update,
+                        "🤔 «"
+                        + token
+                        + "» را نه به‌عنوان دسته می‌شناسم نه عدد.\n\n"
+                        + self._quiz_help_text(),
+                    )
+                    return
+                category = resolved
+
+        saved = self.quiz.leaderboard(chat_id, limit=1)
+        current = self.quiz.current_round(chat_id)
+        if current is not None and current.is_open:
+            # مسابقهٔ قبلی هنوز باز است؛ بی‌صدا دور آن را می‌بندیم تا حالت
+            # «دو دور هم‌زمان» پیش نیاید
+            self.quiz.close_round(chat_id)
+            await self._stop_quiz_timer(chat_id)
+
+        round_ = self.quiz.start_match(chat_id, category=category, length=length)
+        text = self._quiz_round_text(round_, prefix=self._quiz_start_prefix(category, saved))
+        bot = update.get_bot()
+        reply_to = (
+            update.message.message_id
+            if update.message is not None
+            and chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
+            else None
+        )
+        message = await self._send_quiz_bot_message(
+            bot,
+            chat_id,
+            text,
+            self._quiz_keyboard(round_),
+            reply_to_message_id=reply_to,
+        )
+        self._quiz_state[chat_id] = {
+            "round": round_,
+            "message": message,
+            "bot": bot,
+            "text": text,
+            "last_edit": 0.0,
+            "reply_to": reply_to,
+        }
+        await self._start_quiz_timer(chat_id, round_)
+
+    def _quiz_help_text(self) -> str:
+        lines = [
+            QUIZ_TITLE,
+            "",
+            "هر دور یک پرسش چهارگزینه‌ای دارد و زمان محدودی برای جواب هست:",
+            "• پاسخ درست: **۱۰ امتیاز** + جایزهٔ سرعت + جایزهٔ زنجیرهٔ برد",
+            "• هر بازیکن در هر پرسش فقط یک شانس دارد؛ گزینهٔ اشتباه یعنی تماشا!",
+            "",
+            "**دسته‌ها:**",
+        ]
+        for category in QUIZ_CATEGORIES.values():
+            lines.append(f"• {category.icon} `{category.id}` — {category.name}")
+        lines += [
+            "",
+            "**دستورها:**",
+            "• `/quiz` — شروع مسابقهٔ عمومی",
+            "• `/quiz science` — شروع در یک دسته",
+            "• `/quiz 10` یا `/quiz science 10` — مسابقهٔ کوتاه/بلند",
+            "• `/quiz top` — جدول امتیاز این چت",
+            "• `/quiz stop` — پایان دادن به مسابقه",
+        ]
+        return "\n".join(lines)
+
+    def _quiz_start_prefix(self, category: str | None, leaderboard: list[dict[str, Any]]) -> str:
+        if category is None:
+            header = "🚀 **مسابقهٔ عمومی دانش شروع شد!**"
+        else:
+            info = QUIZ_CATEGORIES[category]
+            header = f"🚀 **مسابقهٔ {info.icon} {info.name} شروع شد!**"
+        if leaderboard:
+            top = leaderboard[0]
+            header += (
+                f"\n👑 مدافع عنوان: **{top['name']}** با {to_persian_digits(top['score'])} امتیاز"
+            )
+        return header + "\n\n"
+
+    def _quiz_round_text(
+        self,
+        round_: QuizRound,
+        *,
+        prefix: str = "",
+        remaining: float | None = None,
+    ) -> str:
+        """متن پیام یک دور؛ هم برای نمایش اولیه و هم برای ویرایش‌های تایمر."""
+        info = QUIZ_CATEGORIES[round_.question.category]
+        remaining = self.quiz.remaining_seconds(round_) if remaining is None else remaining
+        lines = [
+            f"{prefix}🧠 **پرسش {to_persian_digits(round_.number)} از {to_persian_digits(round_.total)}** · {info.icon} {info.name}",
+            "",
+            f"❓ **{round_.question.text}**",
+            "",
+        ]
+        for index, option in enumerate(round_.options):
+            lines.append(f"{QUIZ_OPTION_EMOJI[index]} {option}")
+        lines.append("")
+        if round_.is_open:
+            lines.append(
+                f"{self._quiz_time_bar(remaining)} ⏳ **{to_persian_digits(int(remaining))} ثانیه** — "
+                "یکی از دکمه‌های زیر!"
+            )
+            lines.append("")
+            lines.append("💡 هر نفر یک شانس دارد؛ هرچه سریع‌تر، امتیاز بیشتر.")
+        else:
+            lines.append(f"🔒 **زمان این پرسش تمام شد.** پاسخ درست: **{round_.correct_option}**")
+            if round_.winner_name:
+                lines.append(f"🏅 برندهٔ پرسش: **{round_.winner_name}**")
+            lines.append(f"💡 {round_.question.explanation}")
+        return "\n".join(lines)
+
+    def _quiz_result_text(self, outcome: AnswerOutcome, remaining: float) -> str:
+        """متن پس از پاسخ درست: برنده، ریز امتیازها و توضیح پاسخ."""
+        lines = [
+            random.choice(QUIZ_CORRECT_REPLIES).format(
+                name=outcome.display_name, points=to_persian_digits(outcome.points)
+            ),
+        ]
+        details = [f"⏱ سرعت: +{to_persian_digits(outcome.speed_bonus)}"]
+        if outcome.streak_bonus:
+            details.append(
+                f"🔥 زنجیرهٔ {to_persian_digits(outcome.streak)} برد: +{to_persian_digits(outcome.streak_bonus)}"
+            )
+        details.append(f"🏅 امتیاز کل: {to_persian_digits(outcome.total_score)}")
+        lines.append(" · ".join(details))
+        lines += [
+            "",
+            f"✅ پاسخ درست: **{outcome.correct_text}**",
+            f"💡 {outcome.explanation}",
+            "",
+            f"⏳ {to_persian_digits(max(0, int(remaining)))} ثانیه از این پرسش باقی بود؛ پرسش بعدی در راه است…",
+        ]
+        return "\n".join(lines)
+
+    def _quiz_time_bar(self, remaining: float) -> str:
+        """نوار زمانیِ ساده و خوانا برای تایمر زنده."""
+        total = max(1.0, float(self.quiz.round_seconds))
+        ratio = max(0.0, min(1.0, remaining / total))
+        filled = int(round(ratio * 10))
+        return "[" + "█" * filled + "░" * (10 - filled) + "]"
+
+    def _quiz_leaderboard_text(self, chat_id: int, limit: int = 10) -> str:
+        rows = self.quiz.leaderboard(chat_id, limit=limit)
+        if not rows:
+            return (
+                "🏆 **جدول امتیاز مسابقه**\n\n"
+                "هنوز امتیازی ثبت نشده است.\n"
+                "با `/quiz` اولین مسابقه را شروع کنید!"
+            )
+        medals = ("🥇", "🥈", "🥉")
+        lines = ["🏆 **جدول امتیاز مسابقه**", ""]
+        for index, row in enumerate(rows, start=1):
+            medal = medals[index - 1] if index <= len(medals) else f"{index}."
+            lines.append(
+                f"{medal} **{row['name']}** — {to_persian_digits(row['score'])} امتیاز"
+                f"  ({to_persian_digits(row['correct'])} درست از "
+                f"{to_persian_digits(row['answered'])})"
+            )
+        if rows[0]["best_streak"]:
+            lines += [
+                "",
+                f"🔥 بهترین زنجیرهٔ برد: **{to_persian_digits(rows[0]['best_streak'])}** پشت سر هم",
+            ]
+        return "\n".join(lines)
+
+    def _quiz_summary_text(self, summary: dict[str, Any] | None) -> str:
+        if not summary:
+            return "مسابقه‌ای برای جمع‌بندی وجود ندارد."
+        players = summary["players"]
+        lines = [
+            "📊 **جمع‌بندی مسابقه** — "
+            f"{to_persian_digits(summary['rounds_played'])} از "
+            f"{to_persian_digits(summary['total'])} پرسش",
+            "",
+        ]
+        if not players:
+            lines.append("این مسابقه بدون پاسخ درست به پایان رسید! 😅")
+        else:
+            medals = ("🥇", "🥈", "🥉")
+            for index, row in enumerate(players[:5], start=1):
+                medal = medals[index - 1] if index <= len(medals) else f"{index}."
+                lines.append(
+                    f"{medal} **{row['name']}** — {to_persian_digits(row['points'])} امتیاز"
+                    f"  ({to_persian_digits(row['correct'])} پاسخ درست)"
+                )
+        lines += ["", random.choice(QUIZ_END_FOOTERS)]
+        return "\n".join(lines)
+
+    def _quiz_keyboard(self, round_: QuizRound) -> InlineKeyboardMarkup:
+        rows: list[list[InlineKeyboardButton]] = []
+        for index, option in enumerate(round_.options):
+            label = f"{QUIZ_OPTION_EMOJI[index]} {option}"
+            rows.append([InlineKeyboardButton(label, callback_data=f"quiz:a:{index}")])
+        rows.append(
+            [
+                InlineKeyboardButton("🏆 جدول امتیاز", callback_data="quiz_top"),
+                InlineKeyboardButton("⏹ پایان", callback_data="quiz_stop"),
+            ]
+        )
+        return InlineKeyboardMarkup(rows)
+
+    def _quiz_closed_keyboard(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [[InlineKeyboardButton("⏹ پایان مسابقه", callback_data="quiz_stop")]]
+        )
+
+    async def _send_quiz_bot_message(
+        self,
+        bot: Any,
+        chat_id: int,
+        text: str,
+        markup: InlineKeyboardMarkup | None = None,
+        *,
+        reply_to_message_id: int | None = None,
+    ) -> Any | None:
+        """ارسال پیام مسابقه با Markdown و بازگشت خودکار به متن ساده."""
+        try:
+            return await self._call_with_retry(
+                bot.send_message,
+                chat_id=chat_id,
+                text=text,
+                parse_mode=ParseMode.MARKDOWN,
+                reply_markup=markup,
+                reply_to_message_id=reply_to_message_id,
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            log.warning("ارسال پیام مسابقه با Markdown ناموفق بود (%s)؛ متن ساده...", exc)
+            fallback_reply = None if "reply" in str(exc).lower() else reply_to_message_id
+            with contextlib.suppress(Exception):
+                return await self._call_with_retry(
+                    bot.send_message,
+                    chat_id=chat_id,
+                    text=text,
+                    reply_markup=markup,
+                    reply_to_message_id=fallback_reply,
+                    disable_web_page_preview=True,
+                )
+            return None
+
+    async def _start_quiz_timer(self, chat_id: int, round_: QuizRound) -> None:
+        """تایمر زندهٔ دور: پیش‌نمایش را تازه می‌کند و در پایان دور را می‌بندد."""
+        await self._stop_quiz_timer(chat_id)
+        self._quiz_timers[chat_id] = asyncio.create_task(self._quiz_timer(chat_id, round_))
+
+    async def _stop_quiz_timer(self, chat_id: int) -> None:
+        """توقف تایمر چت؛ فراخوانی از داخل خودِ تایمر بی‌خطر است."""
+        task = self._quiz_timers.pop(chat_id, None)
+        if task is None or task.done():
+            return
+        # اگر همین تایمر در حال اجرا باشد، لغو/انتظار روی خود باعث خطا می‌شود
+        with contextlib.suppress(RuntimeError):
+            if task is asyncio.current_task():
+                return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+
+    async def _quiz_timer(self, chat_id: int, round_: QuizRound) -> None:
+        """حلقهٔ تایمر؛ با ساعت خوابِ کوتاه تا ویرایش‌ها به پایان زمان نزدیک شوند."""
+        try:
+            while self.quiz.current_round(chat_id) is round_ and round_.is_open:
+                remaining = self.quiz.remaining_seconds(round_)
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(QUIZ_TICK_SECONDS, remaining))
+                if self.quiz.current_round(chat_id) is not round_ or round_.closed:
+                    return
+                if self.quiz.remaining_seconds(round_) <= 0:
+                    break
+                await self._refresh_quiz_message(chat_id, round_)
+            await self._close_quiz_round(chat_id, round_)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - تایمر هرگز نباید هندلر را بشکند
+            log.exception("تایمر مسابقهٔ دانش با خطای پیش‌بینی‌نشده متوقف شد.")
+
+    async def _refresh_quiz_message(self, chat_id: int, round_: QuizRound) -> None:
+        """ویرایش کم‌هزینهٔ متن دور برای تایمر؛ خطاها فقط لاگ می‌شوند."""
+        state = self._quiz_state.get(chat_id)
+        if not state or state.get("round") is not round_ or round_.closed:
+            return
+        message = state.get("message")
+        bot = state.get("bot")
+        if message is None or bot is None:
+            return
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        if now - float(state.get("last_edit", 0.0)) < QUIZ_MIN_REFRESH:
+            return
+        text = self._quiz_round_text(round_)
+        if state.get("text") == text:
+            return
+        state["last_edit"] = now
+        state["text"] = text
+        delivered = await self._edit_message_safe(
+            bot, chat_id, message.message_id, text, ParseMode.MARKDOWN
+        )
+        if not delivered:
+            log.debug("ویرایش تایمر مسابقه در چت %s ممکن نبود.", chat_id)
+
+    async def _close_quiz_round(self, chat_id: int, round_: QuizRound) -> None:
+        """بستن دور با پایان زمان، نمایش پاسخ درست و رفتن به پرسش بعدی."""
+        closed = self.quiz.close_round(chat_id)
+        if closed is None:
+            return  # پیش‌تر با پاسخ درست یا /quiz stop بسته شده است
+        state = self._quiz_state.pop(chat_id, None)
+        await self._stop_quiz_timer(chat_id)
+        text = self._quiz_round_text(closed)
+        bot = state.get("bot") if state else None
+        message = state.get("message") if state else None
+        if bot is None:
+            return
+        delivered = False
+        if message is not None:
+            delivered = await self._edit_message_safe(
+                bot, chat_id, message.message_id, text, ParseMode.MARKDOWN
+            )
+        if not delivered:
+            await self._send_quiz_bot_message(bot, chat_id, text, self._quiz_closed_keyboard())
+        await self._quiz_advance(chat_id, bot)
+
+    async def _quiz_advance(self, chat_id: int, bot: Any) -> None:
+        """پرسش بعدی مسابقه یا جمع‌بندی پایانی را می‌فرستد."""
+        next_round = self.quiz.next_question(chat_id)
+        if next_round is None:
+            summary = self.quiz.match_summary(chat_id)
+            text = self._quiz_summary_text(summary)
+            await self._send_quiz_bot_message(bot, chat_id, text, self._quiz_closed_keyboard())
+            self._quiz_state.pop(chat_id, None)
+            await self._stop_quiz_timer(chat_id)
+            return
+        text = self._quiz_round_text(next_round)
+        message = await self._send_quiz_bot_message(
+            bot, chat_id, text, self._quiz_keyboard(next_round)
+        )
+        self._quiz_state[chat_id] = {
+            "round": next_round,
+            "message": message,
+            "bot": bot,
+            "text": text,
+            "last_edit": 0.0,
+        }
+        await self._start_quiz_timer(chat_id, next_round)
+
+    async def _handle_quiz_callback(self, update: Update, data: str) -> None:
+        """کلیک روی گزینهٔ مسابقه یا دکمه‌های جدول امتیاز / پایان."""
+        query = update.callback_query
+        chat_id = update.effective_chat.id
+        user = update.effective_user
+        user_id = user.id if user else None
+        bot = query.get_bot()
+
+        if data == "quiz_top":
+            await query.answer()
+            await self._send_quiz_bot_message(bot, chat_id, self._quiz_leaderboard_text(chat_id))
+            return
+
+        if data == "quiz_stop":
+            await query.answer("⏹ مسابقه تمام شد.")
+            match = self.quiz.stop_match(chat_id)
+            self._quiz_state.pop(chat_id, None)
+            await self._stop_quiz_timer(chat_id)
+            if match is None:
+                await self._send_quiz_bot_message(
+                    bot, chat_id, "🤷 مسابقه‌ای در جریان نیست؛ با `/quiz` شروع کنید."
+                )
+                return
+            summary = self.quiz.match_summary(chat_id)
+            await self._send_quiz_bot_message(
+                bot,
+                chat_id,
+                "⏹ **مسابقهٔ دانش پایان یافت.**\n\n" + self._quiz_summary_text(summary),
+            )
+            return
+
+        if not data.startswith("quiz:a:"):
+            return
+        try:
+            option_index = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            await query.answer("گزینهٔ نامعتبر.", show_alert=True)
+            return
+
+        round_ = self.quiz.current_round(chat_id)
+        if round_ is None or not round_.is_open:
+            await query.answer("این پرسش بسته شده است؛ پرسش بعدی در راه است ⏳", show_alert=True)
+            return
+        if self.quiz.remaining_seconds(round_) <= 0:
+            await query.answer("زمان این پرسش تمام شد ⏰", show_alert=True)
+            await self._close_quiz_round(chat_id, round_)
+            return
+
+        display_name = (user.full_name or user.first_name or "بازیکن") if user else "بازیکن"
+        outcome = self.quiz.answer(chat_id, user_id or 0, display_name, option_index)
+
+        if outcome.kind == "locked":
+            await query.answer(
+                "شما در این پرسش جواب داده‌اید؛ تا پرسش بعدی صبر کنید 🙃",
+                show_alert=True,
+            )
+            return
+        if outcome.kind == "invalid_option":
+            await query.answer("گزینهٔ نامعتبر.", show_alert=True)
+            return
+        if outcome.kind == "wrong":
+            await query.answer(f"❌ اشتباه بود: {outcome.option_text}", show_alert=True)
+            await self._send_quiz_bot_message(
+                bot,
+                chat_id,
+                random.choice(QUIZ_WRONG_REPLIES).format(
+                    name=outcome.display_name, choice=f"«{outcome.option_text}»"
+                )
+                + f"\n⏳ {to_persian_digits(int(self.quiz.remaining_seconds(round_)))} "
+                "ثانیه باقی مانده!",
+            )
+            return
+        if outcome.kind != "correct":
+            await query.answer("مسابقه‌ای در جریان نیست؛ با /quiz شروع کنید.", show_alert=True)
+            return
+
+        # پاسخ درست: نمایش نتیجه، بستن دور و رفتن سراغ پرسش بعدی
+        await query.answer("✅ درست بود! 🎉")
+        remaining = self.quiz.remaining_seconds(round_)
+        state = self._quiz_state.pop(chat_id, None)
+        await self._stop_quiz_timer(chat_id)
+        text = self._quiz_result_text(outcome, remaining)
+        message = state.get("message") if state else None
+        delivered = False
+        if message is not None and state is not None:
+            delivered = await self._edit_message_safe(
+                state["bot"], chat_id, message.message_id, text, ParseMode.MARKDOWN
+            )
+        if not delivered:
+            await self._send_quiz_bot_message(bot, chat_id, text)
+        await self._react(update, random.choice(("🎉", "🔥", "👏")))
+        await self._quiz_advance(chat_id, bot)
+
     # ---------------------------------------------------------------- پیام صوتی
     async def handle_voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """دریافت پیام صوتی، تبدیل به متن و پاسخ مدل دربارهٔ آن."""
@@ -910,6 +1460,23 @@ class TelegramLLMBot:
         user = update.effective_user
         is_owner = self.access.is_owner(user.id if user else None)
         target_model: str | None = None
+
+        # کلیک‌های مسابقهٔ دانش مسیر جدا دارند (منطق بازی + دکمه‌های شروع/جدول)
+        if data.startswith("quiz"):
+            if data == "quiz_start":
+                # دکمهٔ «مسابقهٔ دانش» در /start معادل /quiz در همین چت است
+                await query.answer()
+                context.args = []
+                await self.cmd_quiz(update, context)
+                return
+            if data == "quiz_help":
+                await query.answer()
+                context.args = ["help"]
+                await self.cmd_quiz(update, context)
+                return
+            if data.startswith(("quiz:a:", "quiz_top", "quiz_stop")):
+                await self._handle_quiz_callback(update, data)
+                return
 
         # تغییر مدل از دکمه‌های شیشه‌ای هم فقط برای مالک مجاز است. اعتبارسنجی پیش از
         # answer انجام می‌شود تا به هر کلیک فقط یک پاسخ (با متن هشدار درست) برود

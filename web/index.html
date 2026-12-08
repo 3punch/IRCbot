@@ -409,6 +409,14 @@
     </div>
 
     <div class="side-section">
+      <h2>🏆 مسابقهٔ دانش <span id="quiz-total" style="color:var(--accent-2);font-size:11px"></span></h2>
+      <div class="facts-list" id="quiz-board"></div>
+      <div class="side-actions">
+        <button type="button" onclick="resetQuiz()">♻️ پاک‌کردن جدول امتیاز</button>
+      </div>
+    </div>
+
+    <div class="side-section">
       <h2>📊 آمار</h2>
       <div class="stats-grid">
         <div class="stat-card"><div class="num" id="stat-turns">۰</div><div class="lbl">نوبت گفتگو</div></div>
@@ -860,6 +868,47 @@ async function deleteFact(key) {
 }
 
 /* ---------- وضعیت و آمار ---------- */
+async function loadQuiz() {
+  try {
+    const res = await api("/api/quiz");
+    const board = document.getElementById("quiz-board");
+    const total = document.getElementById("quiz-total");
+    // اول جدول همین چت وب؛ اگر خالی بود، جدول سراسری (بازیکنان تلگرام)
+    const rows = ((res.leaderboard && res.leaderboard.length)
+      ? res.leaderboard
+      : res.global_leaderboard || []
+    ).slice(0, 5);
+    total.textContent = res.total_questions + " پرسش · " + res.round_seconds + " ثانیه";
+    if (!rows.length) {
+      board.innerHTML =
+        '<div class="fact-empty">هنوز امتیازی ثبت نشده؛ در تلگرام <code>/quiz</code> را بزنید.</div>';
+      return;
+    }
+    const medals = ["🥇", "🥈", "🥉"];
+    board.innerHTML = rows
+      .map((row, i) => {
+        const medal = medals[i] || (i + 1) + ".";
+        return (
+          `<div class="fact-item"><span>${medal} ${escapeHtml(row.name)}</span>` +
+          `<span style="color:var(--accent-2)">${row.score} · ${row.correct} درست</span></div>`
+        );
+      })
+      .join("");
+  } catch (err) {
+    /* داشبورد نباید به خاطر مسابقه از کار بیفتد */
+  }
+}
+
+async function resetQuiz() {
+  if (!confirm("جدول امتیاز مسابقهٔ این چت پاک شود؟")) return;
+  try {
+    await api("/api/quiz/reset", { method: "POST", body: JSON.stringify({}) });
+    loadQuiz();
+  } catch (err) {
+    alert("پاک‌کردن جدول ناموفق بود.");
+  }
+}
+
 async function refreshStatus() {
   const res = await api("/api/status");
   if (!res.ok) return;
@@ -926,7 +975,14 @@ inputEl.addEventListener("input", () => {
 /* ---------- راه‌اندازی ---------- */
 async function boot() {
   try {
-    await Promise.all([refreshStatus(), loadPersonas(), refreshStats(), loadMoods(), loadKnowledge()]);
+    await Promise.all([
+      refreshStatus(),
+      loadPersonas(),
+      refreshStats(),
+      loadMoods(),
+      loadKnowledge(),
+      loadQuiz(),
+    ]);
     const res = await api("/api/history");
     if (res.ok) {
       const history = await res.json();

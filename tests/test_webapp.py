@@ -326,3 +326,35 @@ def test_web_auto_summarize_llm_timeout_is_not_capped(sample_settings, memory_ma
 
     assert response.status_code == 200
     assert captured["timeout"] == 0
+
+
+def test_quiz_api_exposes_categories_and_leaderboard(sample_settings, memory_manager):
+    """داشبورد باید دسته‌ها، تعداد پرسش و جدول امتیاز را نشان دهد."""
+    client = _client(sample_settings, memory_manager)
+    res = client.get("/api/quiz")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["total_questions"] >= 40
+    ids = {c["id"] for c in data["categories"]}
+    assert {"science", "history", "geography", "literature", "technology"} <= ids
+    assert all(c["count"] >= 8 for c in data["categories"])
+    assert isinstance(data["leaderboard"], list)
+    assert data["round_seconds"] > 0
+
+
+def test_quiz_api_reset_clears_scores(sample_settings, memory_manager):
+    """ریست جدول امتیاز از داشبورد باید فایل ماندگار را هم پاک کند."""
+    from src.quiz import QuizEngine
+
+    writer = QuizEngine(state_dir=sample_settings.state_dir)
+    round_ = writer.start_match(WEB_CHAT_ID)
+    writer.answer(WEB_CHAT_ID, 42, "بازیکن وب", round_.correct_index)
+
+    client = _client(sample_settings, memory_manager)
+    before = client.get("/api/quiz").json()["leaderboard"]
+    assert before and before[0]["name"] == "بازیکن وب"
+
+    res = client.post("/api/quiz/reset")
+    assert res.status_code == 200
+    assert res.json()["removed"] == 1
+    assert client.get("/api/quiz").json()["leaderboard"] == []

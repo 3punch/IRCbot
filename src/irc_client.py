@@ -18,6 +18,13 @@ from src.jokes import pick_joke
 from src.llm import chat_generate
 from src.memory import MAX_FACTS_PER_SESSION, MemoryManager
 from src.moods import get_mood, list_moods, random_mood
+from src.quiz import (
+    QUIZ_CATEGORIES,
+    QuizEngine,
+    QuizRound,
+    normalize_category,
+    to_persian_digits,
+)
 
 log = logging.getLogger("bot.irc")
 
@@ -63,6 +70,13 @@ class IRCClient:
         self._nick_attempts = 0
         # آخرین جوک گفته‌شده تا !joke پشت‌سرهم تکراری نباشد
         self._last_joke: str | None = None
+        # موتور مسابقهٔ دانش (همان جدول امتیازِ تلگرام) و دور در جریان هر کانال
+        self.quiz = QuizEngine(
+            state_dir=self.settings.state_dir,
+            round_seconds=self.settings.quiz_round_seconds,
+            questions_per_match=self.settings.quiz_questions,
+        )
+        self._quiz_channels: dict[str, QuizRound] = {}
 
     @staticmethod
     def _chat_id_for(nick: str) -> int:
@@ -131,6 +145,64 @@ class IRCClient:
 
         self.memory.set_mood(chat_id, mood.id)
         return f"{mood.icon} مزاج عوض شد: {mood.name} — {mood.description}"
+
+    def _handle_quiz_command(self, query: str, channel: str, sender: str) -> str | None:
+        """مسابقهٔ دانش در IRC: !quiz، !quiz 2 (پاسخ)، !quiz top، !quiz stop."""
+        parts = query.split()
+        command = parts[0].lower() if parts else ""
+        arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        # شناسهٔ چت برای امتیاز: هر کانال یک جدول دارد
+        chat_id = self._chat_id_for(channel)
+        current = self._quiz_channels.get(channel)
+
+        if command == "!quiz" and arg and current is not None and current.is_open:
+            # پاسخ به دور جاری با شماره (۱ تا ۴)
+            if arg.isdigit() and 1 <= int(arg) <= 4:
+                outcome = self.quiz.answer(chat_id, self._chat_id_for(sender), sender, int(arg) - 1)
+                if outcome.kind == "correct":
+                    self._quiz_channels.pop(channel, None)
+                    return (
+                        f"✅ {sender} درست زد! +{outcome.points} امتیاز "
+                        f"(کل: {outcome.total_score}) — پاسخ: {outcome.correct_text}"
+                    )
+                if outcome.kind == "wrong":
+                    return f"❌ {sender} اشتباه زد؛ پاسخ درست رو نگه داریم برای بقیه!"
+                if outcome.kind == "locked":
+                    return f"{sender}، تو در این پرسش جواب دادی؛ پرسش بعدی رو صبر کن."
+                return None
+
+        if not command.startswith("!quiz"):
+            return None
+
+        if arg in ("top", "جدول", "leaderboard"):
+            rows = self.quiz.leaderboard(chat_id, limit=5)
+            if not rows:
+                return "🏆 هنوز امتیازی ثبت نشده؛ با !quiz شروع کن!"
+            listing = " | ".join(
+                f"{i}. {row['name']} ({row['score']})" for i, row in enumerate(rows, 1)
+            )
+            return f"🏆 جدول امتیاز: {listing}"
+
+        if arg in ("stop", "end", "پایان"):
+            match = self.quiz.stop_match(chat_id)
+            self._quiz_channels.pop(channel, None)
+            if match is None:
+                return "مسابقه‌ای در جریان نیست؛ با !quiz شروع کن."
+            return "⏹ مسابقهٔ دانش تمام شد."
+
+        # شروع مسابقه (با دستهٔ اختیاری)
+        category = normalize_category(arg) if arg else None
+        if arg and category is None and not arg.isdigit():
+            names = " | ".join(f"{c.icon} {c.id}" for c in QUIZ_CATEGORIES.values())
+            return f"دستهٔ ناشناخته. دسته‌ها: {names}"
+        length = int(arg) if arg.isdigit() else None
+        round_ = self.quiz.start_match(chat_id, category=category, length=length)
+        self._quiz_channels[channel] = round_
+        options = " | ".join(f"{i}. {opt}" for i, opt in enumerate(round_.options, 1))
+        title = f"🧠 پرسش {to_persian_digits(round_.number)} از {to_persian_digits(round_.total)}"
+        if category:
+            title += f" ({QUIZ_CATEGORIES[category].name})"
+        return f"{title}: {round_.question.text} — {options} — !quiz <شمارهٔ گزینه> برای پاسخ"
 
     async def connect_and_run(self) -> None:
         """اتصال به سرور IRC و تلاش دوباره با backoff تا زمان توقف صریح."""
@@ -384,6 +456,8 @@ class IRCClient:
         reply_target = sender if is_pm else target
         # استفاده از شناسه پایدار نام کاربر به عنوان شناسه چت
         chat_id = self._chat_id_for(sender)
+        # کانال مسابقه: در پیام خصوصی، خودِ کاربر؛ در کانال، نام کانال
+        quiz_channel = sender if is_pm else target
 
         # مدیریت دستور ریست
         if clean_query.lower() in ("!new", "!reset", "!clear"):
@@ -407,6 +481,12 @@ class IRCClient:
         mood_reply = self._handle_mood_command(clean_query, chat_id)
         if mood_reply is not None:
             await self.send_privmsg(reply_target, f"{sender}: {mood_reply}")
+            return
+
+        # مسابقهٔ دانش (!quiz): بدون فراخوانی مدل و بدون مصرف سهمیه
+        quiz_reply = self._handle_quiz_command(clean_query, quiz_channel, sender)
+        if quiz_reply is not None:
+            await self.send_privmsg(reply_target, f"{sender}: {quiz_reply}")
             return
 
         # ذکر بدون متن (مثلاً فقط «IRCAIBot:») نباید به مدل فرستاده شود

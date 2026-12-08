@@ -583,3 +583,69 @@ async def test_irc_mood_command_is_free_and_changes_mood(sample_settings, memory
     assert "شاعرانه" in replies[1]
     assert "وجود ندارد" in replies[2]
     assert memory_manager.get_mood(chat_id) == "none"
+
+
+# ───────────────────────────── مسابقهٔ دانش (!quiz) ─────────────────────────────
+
+
+def _irc_client(sample_settings, memory_manager):
+    from src.irc_client import IRCClient
+
+    return IRCClient(sample_settings, memory_manager)
+
+
+def test_irc_quiz_starts_and_accepts_correct_option(sample_settings, memory_manager):
+    client = _irc_client(sample_settings, memory_manager)
+
+    start = client._handle_quiz_command("!quiz", "#room", "ali")
+    assert start is not None and "پرسش ۱ از" in start and "1." in start
+
+    round_ = client._quiz_channels["#room"]
+    answer = client._handle_quiz_command(f"!quiz {round_.correct_index + 1}", "#room", "ali")
+    assert "درست زد" in answer
+    assert client.quiz.leaderboard(client._chat_id_for("#room"))[0]["score"] > 0
+    assert "#room" not in client._quiz_channels
+
+
+def test_irc_quiz_wrong_answer_keeps_round_open(sample_settings, memory_manager):
+    client = _irc_client(sample_settings, memory_manager)
+    client._handle_quiz_command("!quiz", "#room", "ali")
+    round_ = client._quiz_channels["#room"]
+    wrong = (round_.correct_index + 1) % 4
+
+    reply = client._handle_quiz_command(f"!quiz {wrong + 1}", "#room", "ali")
+    assert "اشتباه زد" in reply
+    assert "#room" in client._quiz_channels
+
+
+def test_irc_quiz_second_attempt_is_locked(sample_settings, memory_manager):
+    client = _irc_client(sample_settings, memory_manager)
+    client._handle_quiz_command("!quiz", "#room", "ali")
+    round_ = client._quiz_channels["#room"]
+    wrong = (round_.correct_index + 1) % 4
+
+    client._handle_quiz_command(f"!quiz {wrong + 1}", "#room", "ali")
+    locked = client._handle_quiz_command(f"!quiz {round_.correct_index + 1}", "#room", "ali")
+    assert "جواب دادی" in locked
+
+
+def test_irc_quiz_top_and_stop(sample_settings, memory_manager):
+    client = _irc_client(sample_settings, memory_manager)
+    assert "امتیازی ثبت نشده" in client._handle_quiz_command("!quiz top", "#room", "ali")
+
+    client._handle_quiz_command("!quiz", "#room", "ali")
+    assert "تمام شد" in client._handle_quiz_command("!quiz stop", "#room", "ali")
+    assert "#room" not in client._quiz_channels
+
+
+def test_irc_quiz_unknown_category_lists_options(sample_settings, memory_manager):
+    client = _irc_client(sample_settings, memory_manager)
+    reply = client._handle_quiz_command("!quiz xyz", "#room", "ali")
+    assert "دستهٔ ناشناخته" in reply
+    assert "science" in reply
+
+
+def test_irc_quiz_ignores_non_quiz_commands(sample_settings, memory_manager):
+    client = _irc_client(sample_settings, memory_manager)
+    assert client._handle_quiz_command("!joke", "#room", "ali") is None
+    assert client._handle_quiz_command("سلام", "#room", "ali") is None

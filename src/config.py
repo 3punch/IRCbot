@@ -119,6 +119,10 @@ class Settings(BaseSettings):
     rag_chunk_size: int = Field(default=1200, ge=200, le=8000, alias="RAG_CHUNK_SIZE")
     rag_top_k: int = Field(default=3, ge=1, le=10, alias="RAG_TOP_K")
 
+    # [مسابقهٔ دانش] زمان هر پرسش به ثانیه و تعداد پرسش‌های پیش‌فرض هر مسابقه
+    quiz_round_seconds: int = Field(default=30, ge=10, le=180, alias="QUIZ_ROUND_SECONDS")
+    quiz_questions: int = Field(default=5, ge=1, le=20, alias="QUIZ_QUESTIONS")
+
     # [صدا] مدل‌های STT/TTS سازگار با OpenAI (نیازمند API_KEY)
     stt_model: str = Field(default="whisper-1", alias="STT_MODEL")
     tts_model: str = Field(default="tts-1", alias="TTS_MODEL")

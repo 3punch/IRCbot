@@ -29,6 +29,7 @@ from src.llm import stream_generate
 from src.memory import MAX_FACTS_PER_SESSION, MemoryManager
 from src.moods import get_mood, list_moods, random_mood
 from src.personas import PERSONAS, get_persona, list_personas
+from src.quiz import QUIZ_CATEGORIES, QuizEngine
 from src.rag import KnowledgeStore
 from src.summarizer import llm_summarize_with, summarize_conversation
 
@@ -113,6 +114,19 @@ def create_app(settings: Settings, memory: MemoryManager):
     app.state.ollama_cache: tuple[float, bool] = (0.0, False)
     # پایگاه دانش RAG چت وب (ایندکس متن + جست‌وجوی TF-IDF محلی)
     knowledge = KnowledgeStore(chunk_size=settings.rag_chunk_size)
+
+    def quiz_engine() -> QuizEngine:
+        """موتور مسابقهٔ تازه برای هر درخواست.
+
+        ربات تلگرام و داشبورد هر دو در همان فایل `quiz_scores.json` می‌نویسند؛
+        ساخت تازه (برخلاف نمونهٔ کش‌شده) تضمین می‌کند امتیازی که همین حالا در
+        تلگرام ثبت شده، بی‌درنگ در داشبورد هم دیده شود.
+        """
+        return QuizEngine(
+            state_dir=settings.state_dir,
+            round_seconds=settings.quiz_round_seconds,
+            questions_per_match=settings.quiz_questions,
+        )
 
     token_scheme = APIKeyHeader(name="X-Web-Token", auto_error=False)
 
@@ -237,6 +251,30 @@ def create_app(settings: Settings, memory: MemoryManager):
         memory.set_mood(WEB_CHAT_ID, mood_id)
         mood = get_mood(mood_id)
         return {"id": mood.id, "name": mood.name, "icon": mood.icon}
+
+    # ---------------------------------------------------------------- مسابقهٔ دانش
+    @app.get("/api/quiz", dependencies=[Depends(check_token)])
+    def quiz_info() -> dict:
+        """جدول امتیاز و بانک پرسش برای نمایش در داشبورد."""
+        quiz = quiz_engine()
+        return {
+            "categories": [
+                {"id": c.id, "name": c.name, "icon": c.icon, "count": quiz.question_count(c.id)}
+                for c in QUIZ_CATEGORIES.values()
+            ],
+            "total_questions": quiz.question_count(),
+            "round_seconds": quiz.round_seconds,
+            "questions_per_match": quiz.questions_per_match,
+            # جدول کل: داشبورد نمای کلی همهٔ چت‌ها را نشان می‌دهد
+            "leaderboard": quiz.leaderboard(WEB_CHAT_ID, limit=10),
+            "global_leaderboard": quiz.global_leaderboard(limit=10),
+        }
+
+    @app.post("/api/quiz/reset", dependencies=[Depends(check_token)])
+    def quiz_reset() -> dict:
+        """پاک‌کردن امتیازهای همین چت وب از جدول."""
+        removed = quiz_engine().reset_scores(WEB_CHAT_ID)
+        return {"removed": removed}
 
     # ---------------------------------------------------------------- پایگاه دانش (RAG)
     @app.get("/api/knowledge", dependencies=[Depends(check_token)])

@@ -83,7 +83,7 @@ async def llm_summarize_with(
     api_key: str = "",
     api_base_url: str = "",
     api_model: str = "",
-    timeout: int = 60,
+    timeout: float | None = 0,
 ) -> str:
     """خلاصه‌سازی با مدل زبانی (اول API ابری، بعد Ollama) از طریق chat_generate."""
     from src.llm import chat_generate

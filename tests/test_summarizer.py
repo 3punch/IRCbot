@@ -6,6 +6,7 @@ from src.memory import ChatMessage, MemoryManager
 from src.summarizer import (
     _build_transcript,
     extractive_summarize,
+    llm_summarize_with,
     summarize_conversation,
 )
 
@@ -127,3 +128,21 @@ async def test_summaries_merge_across_runs(roomy_memory):
     )
     assert "خلاصهٔ قبلی" in result
     assert "خلاصهٔ دور دوم" in result
+
+
+@pytest.mark.asyncio
+async def test_llm_summarize_with_defaults_to_unlimited_timeout(monkeypatch):
+    """پیش‌فرض خلاصه‌سازی هم «بدون سقف» است، نه ۶۰ ثانیه سخت‌کدشده."""
+    captured: dict = {}
+
+    async def fake_chat_generate(**kwargs):
+        captured.update(kwargs)
+        return "خلاصه", None, {}
+
+    monkeypatch.setattr("src.llm.chat_generate", fake_chat_generate)
+    result = await llm_summarize_with(
+        "کاربر: سلام", host="http://localhost:11434", model="qwen2.5:14b"
+    )
+
+    assert result == "خلاصه"
+    assert captured["timeout"] == 0

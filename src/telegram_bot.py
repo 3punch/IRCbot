@@ -1560,7 +1560,7 @@ class TelegramLLMBot:
                     api_key=self.settings.api_key,
                     api_base_url=self.settings.api_base_url,
                     api_model=self.settings.api_model,
-                    timeout=min(self.settings.llm_timeout, 20) or 20,
+                    timeout=self.settings.llm_timeout,
                 )
 
             await summarize_conversation(

@@ -1423,6 +1423,34 @@ async def test_auto_summarize_can_be_disabled(sample_settings, memory_manager):
     mock_sum.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_auto_summarize_llm_timeout_is_not_capped(sample_settings, memory_manager):
+    """خلاصه‌سازی تلگرام سقف ۲۰ ثانیه‌ای ندارد و همان LLM_TIMEOUT را می‌دهد."""
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"llm_timeout": 0}),
+        memory=memory_manager,
+    )
+    captured: dict = {}
+
+    async def fake_summary(*args, **kwargs):
+        await kwargs["llm_summarize"]("کاربر: سلام")
+        return None
+
+    async def fake_llm(transcript, **kwargs):
+        captured.update(kwargs)
+        return "خلاصه"
+
+    with (
+        patch("src.telegram_bot.summarize_conversation", side_effect=fake_summary),
+        patch("src.telegram_bot.llm_summarize_with", fake_llm),
+    ):
+        await bot._maybe_summarize(720)
+
+    assert captured["timeout"] == 0
+
+
 # ------------------------------------------------- پایدارسازی جریان پاسخ و تحویل پیام
 
 

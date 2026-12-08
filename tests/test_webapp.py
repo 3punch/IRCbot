@@ -299,3 +299,30 @@ def test_web_chat_triggers_auto_summarize(sample_settings, memory_manager):
 
     assert response.status_code == 200
     mock_sum.assert_awaited_once()
+
+
+def test_web_auto_summarize_llm_timeout_is_not_capped(sample_settings, memory_manager):
+    """خلاصه‌سازی وب هم سقف ۲۰ ثانیه‌ای ندارد؛ همان LLM_TIMEOUT را می‌دهد."""
+    client = _client(sample_settings, memory_manager, llm_timeout=0)
+    captured: dict = {}
+
+    async def fake_stream(**kwargs):
+        yield "پاسخ"
+
+    async def fake_summary(*args, **kwargs):
+        await kwargs["llm_summarize"]("کاربر: سلام")
+        return None
+
+    async def fake_llm(transcript, **kwargs):
+        captured.update(kwargs)
+        return "خلاصه"
+
+    with (
+        patch("src.webapp.stream_generate", fake_stream),
+        patch("src.webapp.summarize_conversation", side_effect=fake_summary),
+        patch("src.webapp.llm_summarize_with", fake_llm),
+    ):
+        response = client.post("/api/chat", json={"message": "سلام"})
+
+    assert response.status_code == 200
+    assert captured["timeout"] == 0

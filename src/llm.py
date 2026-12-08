@@ -36,15 +36,27 @@ class OllamaTimeoutError(LLMError):
     """خطای پایان مهلت پاسخگویی مدل."""
 
 
-def _client_timeout(timeout: float, connect: float = 10.0) -> httpx.Timeout:
+def _client_timeout(timeout: float | None, connect: float = 10.0) -> httpx.Timeout:
     """مهلت‌های HTTP؛ مقدار صفر یا منفی یعنی خواندن پاسخ بدون سقف زمانی."""
     read = float(timeout) if timeout and timeout > 0 else None
     return httpx.Timeout(connect=connect, read=read, write=10.0, pool=10.0)
 
 
-def _api_timeout(timeout: float) -> float:
-    """مهلت API ابری؛ در حالت بدون سقف (۰) یک مهلت متعارفی برای ابر می‌گذاریم."""
-    return min(float(timeout), 60.0) if timeout and timeout > 0 else 60.0
+def _api_timeout(timeout: float | None) -> float | None:
+    """مهلت خواندن API ابری؛ ۰ یا None یعنی بدون سقف، وگرنه حداکثر ۶۰ ثانیه."""
+    if not timeout or timeout <= 0:
+        return None
+    return min(float(timeout), 60.0)
+
+
+def _timeout_message(timeout: float | None) -> str:
+    """متن خطای پایان مهلت مدل؛ در حالت بدون سقف، عدد ثانیه بی‌معناست."""
+    if timeout and timeout > 0:
+        return (
+            f"مدل پس از گذشت {int(timeout)} ثانیه پاسخ نداد. "
+            "ممکن است مدل برای منابع سخت‌افزاری سنگین باشد."
+        )
+    return "مهلت اتصال یا ارسال درخواست به مدل به پایان رسید؛ دوباره تلاش کنید."
 
 
 def extract_thinking(raw_text: str) -> tuple[str | None, str]:
@@ -189,7 +201,7 @@ async def _stream_chat(
     payload: dict[str, Any],
     parser: Callable[[AsyncIterator[str], dict[str, Any] | None], AsyncIterator[str]],
     *,
-    timeout: int,
+    timeout: float | None,
     headers: dict[str, str] | None = None,
     missing_model: str = "",
     meta: dict[str, Any] | None = None,
@@ -215,7 +227,7 @@ async def _stream_api(
     *,
     temperature: float,
     max_tokens: int,
-    timeout: int,
+    timeout: float | None,
     meta: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
     """جریان پاسخ از API ابری سازگار با OpenAI."""
@@ -249,7 +261,7 @@ async def _stream_ollama(
     top_p: float,
     max_tokens: int,
     num_ctx: int,
-    timeout: int,
+    timeout: float | None,
     keep_alive: str,
     meta: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
@@ -289,10 +301,8 @@ async def _stream_ollama(
         ) from exc
 
     except httpx.TimeoutException as exc:
-        log.error("مهلت پاسخگویی جریانی مدل پس از %d ثانیه به پایان رسید.", timeout)
-        raise OllamaTimeoutError(
-            f"مدل پس از گذشت {timeout} ثانیه پاسخ نداد. ممکن است مدل برای منابع سخت‌افزاری سنگین باشد."
-        ) from exc
+        log.error("مهلت پاسخگویی جریانی مدل به پایان رسید (%s ثانیه).", timeout)
+        raise OllamaTimeoutError(_timeout_message(timeout)) from exc
 
     except LLMError:
         raise
@@ -311,7 +321,7 @@ async def stream_generate(
     top_p: float = 0.9,
     max_tokens: int = 2048,
     num_ctx: int = 8192,
-    timeout: int = 300,
+    timeout: float = 0,
     keep_alive: str = "2h",
     api_key: str = "",
     api_base_url: str = "",
@@ -418,7 +428,7 @@ async def chat_generate_api(
     *,
     temperature: float = 0.4,
     max_tokens: int = 2048,
-    timeout: int = 60,
+    timeout: float | None = 0,
 ) -> tuple[str, str | None, dict[str, Any]]:
     """ارسال ناهمگام به APIهای پرسرعت ابری (مانند Groq یا OpenRouter برای سرعت زیر ثانیه)."""
     url = f"{base_url.rstrip('/')}/chat/completions"
@@ -455,7 +465,7 @@ async def chat_generate(
     top_p: float = 0.9,
     max_tokens: int = 2048,
     num_ctx: int = 8192,
-    timeout: int = 300,
+    timeout: float | None = 0,
     keep_alive: str = "2h",
     api_key: str = "",
     api_base_url: str = "",
@@ -533,10 +543,8 @@ async def chat_generate(
         ) from exc
 
     except httpx.TimeoutException as exc:
-        log.error("مهلت پاسخگویی مدل پس از %d ثانیه به پایان رسید.", timeout)
-        raise OllamaTimeoutError(
-            f"مدل پس از گذشت {timeout} ثانیه پاسخ نداد. ممکن است مدل برای منابع سخت‌افزاری سنگین باشد."
-        ) from exc
+        log.error("مهلت پاسخگویی مدل به پایان رسید (%s ثانیه).", timeout)
+        raise OllamaTimeoutError(_timeout_message(timeout)) from exc
 
     except LLMError:
         raise

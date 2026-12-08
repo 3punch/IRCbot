@@ -477,3 +477,31 @@ async def test_chat_generate_client_timeout_matches_llm_timeout(
         assert read_value is None
     else:
         assert read_value == expected_read
+
+
+def test_api_timeout_zero_leaves_cloud_calls_unbounded():
+    """با LLM_TIMEOUT=0 سقف ۶۰ ثانیه‌ای API ابری هم برداشته می‌شود."""
+    from src.llm import _api_timeout
+
+    assert _api_timeout(0) is None
+    assert _api_timeout(None) is None
+    assert _api_timeout(300) == 60.0
+    assert _api_timeout(15) == 15.0
+
+
+def test_default_timeouts_are_unlimited():
+    """پیش‌فرض توابع مدل یعنی «بدون سقف زمانی»، نه یک عدد سخت‌کدشده."""
+    import inspect
+
+    from src.llm import chat_generate, stream_generate
+
+    assert inspect.signature(chat_generate).parameters["timeout"].default == 0
+    assert inspect.signature(stream_generate).parameters["timeout"].default == 0
+
+
+def test_timeout_message_avoids_zero_seconds():
+    """در حالت بدون سقف، پیام خطا نباید «گذشت ۰ ثانیه» بگوید."""
+    from src.llm import _timeout_message
+
+    assert "0 ثانیه" not in _timeout_message(0)
+    assert "30 ثانیه" in _timeout_message(30)

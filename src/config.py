@@ -41,8 +41,9 @@ class Settings(BaseSettings):
     ollama_keep_alive: str = Field(default="2h", alias="OLLAMA_KEEP_ALIVE")
 
     # [پایدارسازی جریان پاسخ] اگر مدل در این مدت (ثانیه) هیچ تکه‌ای از پاسخ تحویل
-    # ندهد، جریان با پیام خطای روشن متوقف می‌شود تا چت روی «در حال تایپ» گیر نکند
-    stream_stall_timeout: int = Field(default=120, ge=15, le=1800, alias="STREAM_STALL_TIMEOUT")
+    # ندهد، جریان با پیام خطای روشن متوقف می‌شود تا چت روی «در حال تایپ» گیر نکند.
+    # مقدار ۰ (پیش‌فرض) = نگهبان سکوت خاموش است؛ مدل هرقدر طول بدهد منتظر می‌مانیم
+    stream_stall_timeout: int = Field(default=0, ge=0, le=1800, alias="STREAM_STALL_TIMEOUT")
     # سقف کل مدت تولید پاسخ به ثانیه (۰ = بدون سقف)؛ محافظت در برابر مدل‌های بسیار
     # کندی که جریان را «چک» و بی‌پایان ادامه می‌دهند و قفل چت را آزاد نمی‌کنند
     stream_total_timeout: int = Field(default=0, ge=0, le=7200, alias="STREAM_TOTAL_TIMEOUT")

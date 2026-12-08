@@ -1332,9 +1332,14 @@ class TelegramLLMBot:
                             f"محافظت از گفتگو متوقف شد. پاسخ‌های ناقص حفظ شده‌اند."
                         )
                     try:
-                        delta = await asyncio.wait_for(
-                            stream_iter.__anext__(), timeout=stall_timeout
-                        )
+                        if stall_timeout > 0:
+                            delta = await asyncio.wait_for(
+                                stream_iter.__anext__(), timeout=stall_timeout
+                            )
+                        else:
+                            # نگهبان سکوت خاموش است (STREAM_STALL_TIMEOUT=0)؛
+                            # بدون هیچ مهلتی منتظر تکهٔ بعدی می‌مانیم
+                            delta = await stream_iter.__anext__()
                     except StopAsyncIteration:
                         break
                     except asyncio.TimeoutError:

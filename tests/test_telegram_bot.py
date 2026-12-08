@@ -1494,6 +1494,35 @@ async def test_stream_stall_timeout_aborts_and_releases_chat(sample_settings, me
 
 
 @pytest.mark.asyncio
+async def test_stream_stall_watchdog_disabled_by_default(sample_settings, memory_manager):
+    """با STREAM_STALL_TIMEOUT=0 نگهبان سکوت خاموش است: مدل کند هم بدون خطا
+    پاسخ کامل می‌دهد و کاربر پیام «مهلت به پایان رسید» نمی‌بیند."""
+    import asyncio
+    from unittest.mock import patch
+
+    assert sample_settings.stream_stall_timeout == 0
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = -100999
+    update, context, mock_bot = _group_update_mock(chat_id, 42, "@testbot سلام")
+
+    async def slow_stream(**kwargs):
+        # مکث بلندتر از نگهبان قدیمی، تا معلوم شود هیچ مهلتی اعمال نمی‌شود
+        await asyncio.sleep(0.4)
+        yield "پاسخ کامل"
+
+    placeholder = MagicMock()
+    placeholder.message_id = 77
+    mock_bot.send_message.return_value = placeholder
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: slow_stream()):
+        await asyncio.wait_for(bot.handle_text_message(update, context), timeout=10)
+
+    edit_texts = [c[1]["text"] for c in mock_bot.edit_message_text.call_args_list]
+    assert any("پاسخ کامل" in t for t in edit_texts)
+    assert not any("مهلت" in t for t in edit_texts)
+
+
+@pytest.mark.asyncio
 async def test_stream_total_timeout_aborts_crawling_stream(sample_settings, memory_manager):
     """جریانِ بسیار کند که مدام تکهٔ کوچک می‌فرستد هم باید سرانجام متوقف شود
     (سقف کل زمان)، تا تایپینگ بی‌پایان نشود."""

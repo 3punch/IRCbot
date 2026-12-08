@@ -106,3 +106,40 @@ async def test_synthesize_empty_audio_raises():
     with patch("src.audio.httpx.AsyncClient", mock_cls):
         with pytest.raises(AudioError, match="خالی"):
             await synthesize_speech(api_key="k", text="سلام")
+
+
+# ---------------------------------------------------------------- مهلت زمانی
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("timeout", "expected_read"), [(0, None), (180, 180.0)])
+async def test_transcribe_audio_timeout_is_configurable(timeout, expected_read):
+    """مهلت STT قابل تنظیم است و ۰ یعنی خواندن پاسخ بدون سقف زمانی."""
+    mock_cls, _ = _mock_client(response=_ok_response(payload={"text": "سلام"}))
+    with patch("src.audio.httpx.AsyncClient", mock_cls):
+        await transcribe_audio(api_key="k", audio_bytes=b"x", timeout=timeout)
+    read_value = mock_cls.call_args.kwargs["timeout"].read
+    if expected_read is None:
+        assert read_value is None
+    else:
+        assert read_value == expected_read
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("timeout", "expected_read"), [(0, None), (180, 180.0)])
+async def test_synthesize_speech_timeout_is_configurable(timeout, expected_read):
+    """مهلت TTS قابل تنظیم است و ۰ یعنی خواندن پاسخ بدون سقف زمانی."""
+    mock_cls, _ = _mock_client(response=_ok_response(content=b"MP3"))
+    with patch("src.audio.httpx.AsyncClient", mock_cls):
+        await synthesize_speech(api_key="k", text="سلام", timeout=timeout)
+    read_value = mock_cls.call_args.kwargs["timeout"].read
+    if expected_read is None:
+        assert read_value is None
+    else:
+        assert read_value == expected_read
+
+
+def test_audio_default_timeouts_are_unlimited():
+    """پیش‌فرض هر دو مسیر صوتی «بدون سقف» است، نه ۶۰ ثانیه سخت‌کدشده."""
+    import inspect
+
+    assert inspect.signature(transcribe_audio).parameters["timeout"].default == 0
+    assert inspect.signature(synthesize_speech).parameters["timeout"].default == 0

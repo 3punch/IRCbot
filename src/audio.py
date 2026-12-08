@@ -32,6 +32,15 @@ def _normalize_base(api_base_url: str) -> str:
     return (api_base_url or "").rstrip("/")
 
 
+def _audio_timeout(timeout: float | None) -> httpx.Timeout:
+    """مهلت سرویس صوتی؛ ۰ یا None یعنی خواندن پاسخ بدون سقف زمانی.
+
+    اتصال و ارسال درخواست محدود می‌مانند تا آپلودِ معلق گفتگو را قفل نکند.
+    """
+    read = float(timeout) if timeout and timeout > 0 else None
+    return httpx.Timeout(connect=60.0, read=read, write=60.0, pool=60.0)
+
+
 async def transcribe_audio(
     *,
     api_key: str,
@@ -40,7 +49,7 @@ async def transcribe_audio(
     filename: str = "voice.ogg",
     language: str = "",
     model: str = DEFAULT_STT_MODEL,
-    timeout: float = 60.0,
+    timeout: float | None = 0,
 ) -> str:
     """ارسال فایل صوتی به سرویس transcription و بازگرداندن متن پیاده‌سازی‌شده."""
     if not api_key:
@@ -53,7 +62,7 @@ async def transcribe_audio(
     if language:
         data["language"] = language
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=_audio_timeout(timeout)) as client:
             response = await client.post(
                 f"{base}/audio/transcriptions",
                 headers={"Authorization": f"Bearer {api_key}"},
@@ -81,7 +90,7 @@ async def synthesize_speech(
     text: str,
     voice: str = DEFAULT_TTS_VOICE,
     model: str = DEFAULT_TTS_MODEL,
-    timeout: float = 60.0,
+    timeout: float | None = 0,
 ) -> bytes:
     """ساخت فایل صوتی MP3 از متن با سرویس speech."""
     if not api_key:
@@ -94,7 +103,7 @@ async def synthesize_speech(
         raise AudioError("متنی برای گفتار داده نشد.")
     base = _normalize_base(api_base_url) or "https://api.openai.com/v1"
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=_audio_timeout(timeout)) as client:
             response = await client.post(
                 f"{base}/audio/speech",
                 headers={"Authorization": f"Bearer {api_key}"},

@@ -498,13 +498,8 @@ async def chat_generate(
     }
 
     try:
-        # تنظیم timeout برای خواندن پاسخ
-        client_timeout = httpx.Timeout(
-            connect=10.0,
-            read=float(timeout),
-            write=10.0,
-            pool=10.0,
-        )
+        # تنظیم timeout برای خواندن پاسخ؛ مقدار ۰ یعنی خواندن بدون سقف زمانی
+        client_timeout = _client_timeout(timeout)
 
         async with httpx.AsyncClient(timeout=client_timeout) as client:
             log.info("ارسال درخواست به مدل %s (تعداد پیام‌ها: %d)", model, len(messages))

@@ -444,3 +444,36 @@ def test_client_timeout_zero_disables_read_deadline():
 
     assert _client_timeout(0).read is None
     assert _client_timeout(300).read == 300.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("timeout", "expected_read"), [(0, None), (300, 300.0)])
+async def test_chat_generate_client_timeout_matches_llm_timeout(
+    monkeypatch, timeout, expected_read
+):
+    """مسیر غیرجریانی هم مثل مسیر جریانی است: ۰ یعنی خواندن پاسخ بدون سقف زمانی."""
+    captured: dict = {}
+    real_client = httpx.AsyncClient
+
+    def factory(**kwargs):
+        captured.update(kwargs)
+        return real_client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={"message": {"content": "سلام"}})
+            ),
+            **kwargs,
+        )
+
+    monkeypatch.setattr("src.llm.httpx.AsyncClient", factory)
+    answer, _thinking, _stats = await chat_generate(
+        host="http://localhost:11434",
+        model="qwen2.5:14b",
+        messages=[{"role": "user", "content": "سلام"}],
+        timeout=timeout,
+    )
+    assert answer == "سلام"
+    read_value = captured["timeout"].read
+    if expected_read is None:
+        assert read_value is None
+    else:
+        assert read_value == expected_read

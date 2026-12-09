@@ -2094,13 +2094,16 @@ class TelegramLLMBot:
         if not delivered:
             # تضمین تحویل: اگر ویرایش پیام پیش‌نمایش شکست بخورد (محدودیت نرخ،
             # خطای شبکه و…) متن نهایی به‌صورت پیام جدید ارسال می‌شود تا کاربر
-            # هرگز روی «در حال فکر کردن…» بلاتکلیف نماند
+            # هرگز روی «در حال فکر کردن…» بلاتکلیف نماند. پیام پیش‌نمایش قدیمی
+            # (که متن ناقص در آن مانده) حذف می‌شود تا پیام نصفه‌ونیمه باقی نماند
             log.warning("ویرایش پاسخ نهایی ناموفق بود؛ ارسال به‌صورت پیام جدید.")
             await self._send_safe_message(
                 update,
                 chunks[0],
                 reply_to_message_id=(update.message.message_id if is_group else None),
             )
+            with contextlib.suppress(Exception):
+                await bot.delete_message(chat_id=chat_id, message_id=placeholder.message_id)
         for chunk in chunks[1:]:
             await self._send_safe_message(update, chunk)
 
@@ -2135,6 +2138,9 @@ class TelegramLLMBot:
             if not delivered:
                 # همان منطق تضمین تحویل: خطا باید حتی با شکست ویرایش به کاربر برسد
                 await self._send_safe_message(update, err_msg)
+                # پیام پیش‌نمایش قدیمی را حذف کن تا متن ناقص باقی نماند
+                with contextlib.suppress(Exception):
+                    await bot.delete_message(chat_id=chat_id, message_id=placeholder.message_id)
         else:
             await self._send_safe_message(update, err_msg)
 

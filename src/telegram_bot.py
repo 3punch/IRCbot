@@ -1873,6 +1873,13 @@ class TelegramLLMBot:
             # زودتر از stall_timeout برسد و کل تولید هم از total_timeout عبور نکند؛
             # در غیر این صورت جریان با خطای Timeout متوقف می‌شود تا چت هرگز روی
             # «در حال تایپ» نامحدود نماند و قفل گفتگو آزاد شود
+            log.info(
+                "شروع درخواست به مدل: chat=%s model=%s شمار پیام‌ها=%d مهلت نخستین تکه=%s ثانیه",
+                chat_id,
+                active_model,
+                len(messages),
+                self.settings.stream_first_token_timeout,
+            )
             stream = stream_generate(
                 host=self.settings.ollama_host,
                 model=active_model,
@@ -1937,6 +1944,12 @@ class TelegramLLMBot:
                         raise OllamaTimeoutError(
                             f"مدل به مدت {int(stall_timeout)} ثانیه هیچ تکه‌ای از پاسخ تحویل"
                             " نداد؛ جریان پاسخ متوقف شد."
+                        )
+                    if not first_delta_seen:
+                        log.info(
+                            "نخستین تکهٔ پاسخ از مدل رسید: chat=%s پس از %.1f ثانیه",
+                            chat_id,
+                            loop.time() - started_at,
                         )
                     first_delta_seen = True
                     received.append(delta)

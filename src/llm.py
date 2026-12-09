@@ -82,7 +82,8 @@ def extract_thinking(raw_text: str) -> tuple[str | None, str]:
     return None, raw_text.strip()
 
 
-# تگ بسته‌ی تفکر؛ chr استفاده شد تا در جریان پردازش متن، تگ HTML تلقی نشود
+# تگ‌های تفکر؛ chr استفاده شد تا در جریان پردازش متن، تگ HTML تلقی نشود
+_OPEN_THINK_TAG = chr(60) + "think" + chr(62)
 _CLOSE_THINK_TAG = chr(60) + "/think" + chr(62)
 
 
@@ -104,6 +105,8 @@ async def iter_ollama_deltas(
     اگر ``meta`` داده شود، آمار نهایی تکهٔ ``done`` (شمار توکن‌های تولیدشده و
     مدت زمان ارزیابی) در آن ذخیره می‌شود تا بتوان سرعت تولید را نشان داد.
     """
+    # آیا بلوک تفکر باز است؟ تا تگ بسته فقط یک بار و پیش از نخستین متن پاسخ بیاید
+    thinking_open = False
     async for line in lines:
         line = line.strip()
         if not line:
@@ -121,16 +124,34 @@ async def iter_ollama_deltas(
             raise LLMError(str(data["error"]))
         message = data.get("message")
         if isinstance(message, dict):
+            # مدل‌های استدلالی (مانند Qwen3 و Gemma 4) ابتدا بخش تفکر را در فیلد
+            # «thinking» می‌فرستند و تنها بعد از آن متن پاسخ را. اگر این تکه‌ها
+            # نادیده گرفته شوند، نگهبان سکوتِ جریان آن‌ها را «بی‌خروجی» می‌بیند و
+            # پاسخ را نیمه‌کاره قطع می‌کند؛ پس به شکل بلوک <think> تحویل می‌شوند.
+            thinking = message.get("thinking") or ""
+            if thinking:
+                if not thinking_open:
+                    yield _OPEN_THINK_TAG
+                    thinking_open = True
+                yield thinking
             delta = message.get("content") or ""
             if delta:
+                if thinking_open:
+                    yield _CLOSE_THINK_TAG
+                    thinking_open = False
                 yield delta
-        if data.get("done") and meta is not None:
-            eval_count = data.get("eval_count")
-            eval_duration = data.get("eval_duration")
-            if isinstance(eval_count, int):
-                meta["eval_count"] = eval_count
-            if isinstance(eval_duration, int) and eval_duration > 0:
-                meta["eval_duration"] = eval_duration
+        if data.get("done"):
+            # تفکری که متن پاسخ نداشت هم باید بسته شود تا پاسخ نهایی خالی نماند
+            if thinking_open:
+                yield _CLOSE_THINK_TAG
+                thinking_open = False
+            if meta is not None:
+                eval_count = data.get("eval_count")
+                eval_duration = data.get("eval_duration")
+                if isinstance(eval_count, int):
+                    meta["eval_count"] = eval_count
+                if isinstance(eval_duration, int) and eval_duration > 0:
+                    meta["eval_duration"] = eval_duration
 
 
 def _to_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -162,6 +183,7 @@ async def iter_openai_sse_deltas(
     اگر ``meta`` داده شود، ``usage.completion_tokens`` تکهٔ پایانی جریان در آن
     ذخیره می‌شود (وقتی درخواست ``stream_options.include_usage`` داشته باشد).
     """
+    thinking_open = False
     async for line in lines:
         line = line.strip()
         if not line.startswith("data:"):
@@ -191,8 +213,19 @@ async def iter_openai_sse_deltas(
         delta_obj = choices[0].get("delta")
         if not isinstance(delta_obj, dict):
             continue
+        # مدل‌های استدلالی ابری، تفکر را در فیلد جداگانه می‌فرستند؛ همان بلوک
+        # <think> ساخته می‌شود تا نگهبان سکوتِ جریان، پاسخ را قطع نکند
+        reasoning = delta_obj.get("reasoning_content") or delta_obj.get("reasoning") or ""
+        if reasoning:
+            if not thinking_open:
+                yield _OPEN_THINK_TAG
+                thinking_open = True
+            yield reasoning
         delta = delta_obj.get("content") or ""
         if delta:
+            if thinking_open:
+                yield _CLOSE_THINK_TAG
+                thinking_open = False
             yield delta
 
 

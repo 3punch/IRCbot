@@ -1869,9 +1869,9 @@ class TelegramLLMBot:
             stream_meta: dict[str, Any] = {}
             started_at = loop.time()
 
-            # پیمایش جریان با نگهبان زمان (watchdog): هر تکه باید زودتر از
-            # stall_timeout برسد و کل تولید هم از total_timeout عبور نکند؛ در غیر
-            # این صورت جریان با خطای Timeout متوقف می‌شود تا چت هرگز روی
+            # پیمایش جریان با نگهبان زمان (watchdog): پس از نخستین تکه، هر تکه باید
+            # زودتر از stall_timeout برسد و کل تولید هم از total_timeout عبور نکند؛
+            # در غیر این صورت جریان با خطای Timeout متوقف می‌شود تا چت هرگز روی
             # «در حال تایپ» نامحدود نماند و قفل گفتگو آزاد شود
             stream = stream_generate(
                 host=self.settings.ollama_host,
@@ -1891,6 +1891,10 @@ class TelegramLLMBot:
             stream_iter = stream.__aiter__()
             stall_timeout = float(self.settings.stream_stall_timeout)
             total_timeout = float(self.settings.stream_total_timeout)
+            # پیش از نخستین تکه، نگهبان سکوت اعمال نمی‌شود: مدل ممکن است در حال
+            # بارگذاری در رم باشد و مدت‌ها هیچ تکه‌ای نفرستد؛ قطع کردن پاسخ در این
+            # مرحله، پاسخ سالم را از بین می‌برد
+            first_delta_seen = False
             try:
                 while True:
                     if total_timeout > 0 and loop.time() - started_at >= total_timeout:
@@ -1899,12 +1903,12 @@ class TelegramLLMBot:
                             f"محافظت از گفتگو متوقف شد. پاسخ‌های ناقص حفظ شده‌اند."
                         )
                     try:
-                        if stall_timeout > 0:
+                        if stall_timeout > 0 and first_delta_seen:
                             delta = await asyncio.wait_for(
                                 stream_iter.__anext__(), timeout=stall_timeout
                             )
                         else:
-                            # نگهبان سکوت خاموش است (STREAM_STALL_TIMEOUT=0)؛
+                            # نخستین تکه یا نگهبان خاموش (STREAM_STALL_TIMEOUT=0):
                             # بدون هیچ مهلتی منتظر تکهٔ بعدی می‌مانیم
                             delta = await stream_iter.__anext__()
                     except StopAsyncIteration:
@@ -1914,6 +1918,7 @@ class TelegramLLMBot:
                             f"مدل به مدت {int(stall_timeout)} ثانیه هیچ تکه‌ای از پاسخ تحویل"
                             " نداد؛ جریان پاسخ متوقف شد."
                         )
+                    first_delta_seen = True
                     received.append(delta)
                     if placeholder is None:
                         continue
@@ -1992,7 +1997,9 @@ class TelegramLLMBot:
             err_msg = (
                 "⏳ **مهلت پاسخگویی مدل به پایان رسید**\n\n"
                 f"{exc}\n\n"
-                "💡 پیشنهاد می‌شود از مدل سبک‌تر `huihui_ai/qwen3.5-abliterated:9b` استفاده کنید یا مهلت را در تنظیمات افزایش دهید."
+                "💡 **راهکار:** مقدار `STREAM_STALL_TIMEOUT` را در تنظیمات صفر کنید"
+                " (نگهبان خاموش) یا بزرگ‌تر بگذارید، یا از مدل سبک‌تر"
+                " `huihui_ai/qwen3.5-abliterated:9b` استفاده کنید."
             )
             await fail(err_msg)
 

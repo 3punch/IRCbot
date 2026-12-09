@@ -20,7 +20,7 @@ def test_default_settings(monkeypatch):
     assert settings.num_ctx == 8192
     assert settings.max_history_turns == 15
     assert settings.default_persona == "general"
-    assert settings.show_thinking is True
+    assert settings.show_thinking is False
 
 
 def test_settings_trailing_slash_strip(monkeypatch):

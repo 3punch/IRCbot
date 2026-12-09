@@ -64,8 +64,8 @@ class Settings(BaseSettings):
     # مدل بینایی (vision) برای تحلیل عکس‌ها؛ خالی = از مدل فعال استفاده می‌شود
     # (مدل باید از vision پشتیبانی کند، مانند llava یا qwen2.5-vl)
     vision_model: str = Field(default="", alias="VISION_MODEL")
-    # نمایش سرعت تولید توکن در پایان پاسخ‌های جریانی
-    show_speed_stats: bool = Field(default=True, alias="SHOW_SPEED_STATS")
+    # نمایش سرعت تولید توکن در پایان پاسخ‌های جریانی (پیش‌فرض خاموش)
+    show_speed_stats: bool = Field(default=False, alias="SHOW_SPEED_STATS")
 
     # حافظه گفتگو
     max_history_turns: int = Field(default=15, ge=1, le=100, alias="MAX_HISTORY_TURNS")
@@ -78,7 +78,7 @@ class Settings(BaseSettings):
 
     # شخصیت و رفتار
     default_persona: str = Field(default="general", alias="DEFAULT_PERSONA")
-    show_thinking: bool = Field(default=True, alias="SHOW_THINKING")
+    show_thinking: bool = Field(default=False, alias="SHOW_THINKING")
 
     # کنترل دسترسی
     # شناسه‌های عددی کاربران مجاز، جداشده با کاما. خالی = ربات برای همه باز است.

@@ -1122,7 +1122,10 @@ def test_tokens_per_sec_falls_back_to_wall_clock():
 async def test_speed_footer_shown_when_stats_enabled(sample_settings, memory_manager):
     from unittest.mock import patch
 
-    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    bot = TelegramLLMBot(
+        settings=sample_settings.model_copy(update={"show_speed_stats": True}),
+        memory=memory_manager,
+    )
     update, mock_bot = _private_update(chat_id=507, user_id=1, message_id=7, text="سلام")
     context = MagicMock()
     context.bot = mock_bot

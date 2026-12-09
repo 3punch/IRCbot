@@ -229,6 +229,8 @@ class TelegramLLMBot:
         self._model_choices: dict[int, list[str]] = {}
         # آخرین جوک گفته‌شده تا /joke پشت‌سرهم یک جوک را تکرار نکند
         self._last_joke: str | None = None
+        # آخرین ری‌اکشن هر چت، تا ری‌اکشن پشت‌سرهم یکسان نباشد
+        self._last_reaction: dict[int, str] = {}
         # پایگاه دانش RAG هر چت (ایندکس فایل‌ها + جست‌وجوی معنایی محلی)
         self.knowledge = KnowledgeStore(chunk_size=settings.rag_chunk_size)
         # موتور مسابقهٔ دانش: بانک پرسش + جدول امتیاز ماندگار (کاملاً محلی)
@@ -1634,9 +1636,17 @@ class TelegramLLMBot:
         is_reply, has_mention = self._group_addressing(update, username)
         return is_reply or has_mention
 
-    @staticmethod
-    def _reaction_for_message(text: str, stage: str, exclude: str | None = None) -> str:
-        """انتخاب ری‌اکشن متنوع؛ ری‌اکشن آغاز و پایان عمداً از دو مجموعه‌اند."""
+    def _reaction_for_message(
+        self,
+        text: str,
+        stage: str,
+        exclude: str | None = None,
+        chat_id: int | None = None,
+    ) -> str:
+        """انتخاب ری‌اکشن متنوع؛ ری‌اکشن آغاز و پایان عمداً از دو مجموعه‌اند.
+
+        ری‌اکشنی که دفعهٔ قبل در همان چت استفاده شد کنار گذاشته می‌شود تا کاربر
+        هر بار ری‌اکشن تازه ببیند."""
         lowered = text.lower()
         if stage == "start":
             reactions = ["👀", "🤔", "💡", "😮"]
@@ -1650,8 +1660,14 @@ class TelegramLLMBot:
                 reactions = ["❤️", "🙏", "👍"]
             elif any(word in lowered for word in ("خنده", "جوک", "😂", "بامزه")):
                 reactions = ["😂", "🎉", "🔥"]
-        choices = [emoji for emoji in reactions if emoji != exclude]
-        return random.choice(choices or reactions)
+        last = self._last_reaction.get(chat_id) if chat_id is not None else None
+        choices = [emoji for emoji in reactions if emoji != exclude and emoji != last]
+        if not choices:
+            choices = [emoji for emoji in reactions if emoji != exclude] or list(reactions)
+        picked = random.choice(choices)
+        if chat_id is not None:
+            self._last_reaction[chat_id] = picked
+        return picked
 
     async def _reply_to_text(
         self,
@@ -1669,7 +1685,7 @@ class TelegramLLMBot:
         # ساخته نشود و ترتیب پرسش/پاسخ در حافظه به‌هم نریزد
         async with self._lock_for(chat_id):
             # ری‌اکشن «دیدم!» به پیام کاربر؛ نشانهٔ زندهٔ شروع پردازش
-            start_reaction = self._reaction_for_message(user_text, "start")
+            start_reaction = self._reaction_for_message(user_text, "start", chat_id=chat_id)
             await self._react(update, start_reaction)
             self.memory.add_user_message(chat_id, user_text)
             messages = self.memory.get_messages_for_llm(chat_id)
@@ -1856,7 +1872,9 @@ class TelegramLLMBot:
                 update, bot, chat_id, placeholder, is_group, received, err_msg
             )
             self._reconcile_failed_turn(chat_id, received, turn_state["assistant_saved"])
-            await self._react(update, self._reaction_for_message(reaction_text, "error"))
+            await self._react(
+                update, self._reaction_for_message(reaction_text, "error", chat_id=chat_id)
+            )
 
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(self._typing_loop(context, chat_id, stop_typing))
@@ -2000,11 +2018,7 @@ class TelegramLLMBot:
             await self._finalize_reply(update, bot, chat_id, placeholder, is_group, full_reply)
             await self._react(
                 update,
-                self._reaction_for_message(
-                    reaction_text,
-                    "success",
-                    exclude=self._reaction_for_message(reaction_text, "start"),
-                ),
+                self._reaction_for_message(reaction_text, "success", chat_id=chat_id),
             )
             # خلاصه‌سازی خودکار تاریخچهٔ بلند (هرگز جریان پاسخ را نمی‌شکند)
             if self.settings.auto_summarize:
@@ -2133,14 +2147,28 @@ class TelegramLLMBot:
         message = update.effective_message
         if message is None:
             return
-        try:
-            await update.get_bot().set_message_reaction(
-                chat_id=message.chat_id,
-                message_id=message.message_id,
-                reaction=[emoji],
-            )
-        except Exception:
-            log.debug("اعمال ری‌اکشن %s ممکن نبود (نادیده گرفته شد).", emoji)
+        # اگر تلگرام ری‌اکشن اول را نپذیرد (محدودیت چت یا خطای گذرا)، با ری‌اکشن
+        # جایگزین دوباره تلاش می‌کنیم تا کاربر همیشه یک ری‌اکشن ببیند
+        candidates = [emoji] + [e for e in ("👍", "🔥", "❤️", "😂", "👀") if e != emoji]
+        last_error: Exception | None = None
+        for index, candidate in enumerate(candidates[:3]):
+            try:
+                await update.get_bot().set_message_reaction(
+                    chat_id=message.chat_id,
+                    message_id=message.message_id,
+                    reaction=[candidate],
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - ری‌اکشن هرگز پردازش را نمی‌شکند
+                last_error = exc
+                if index == 0:
+                    log.warning(
+                        "اعمال ری‌اکشن %s ممکن نبود: %s — تلاش با ری‌اکشن جایگزین",
+                        emoji,
+                        exc,
+                    )
+                    await asyncio.sleep(0.3)
+        log.debug("ری‌اکشن روی پیام اعمال نشد: %s", last_error)
 
     @staticmethod
     def _tokens_per_sec(stream_meta: dict[str, Any], elapsed: float) -> float:

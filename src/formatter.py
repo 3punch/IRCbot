@@ -186,7 +186,7 @@ def split_message(text: str, max_size: int = MAX_CHUNK_SIZE) -> list[str]:
 def format_response_with_thinking(
     answer: str,
     thinking: str | None = None,
-    show_thinking: bool = True,
+    show_thinking: bool = False,
 ) -> str:
     """
     ترکیب بخش استدلال و پاسخ نهایی برای نمایش به کاربر.

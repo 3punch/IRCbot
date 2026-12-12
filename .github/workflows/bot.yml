@@ -4,15 +4,28 @@ name: Run Telegram Bot 24/7
 # اجرای ۲۴ ساعته و رایگان ربات تلگرام روی سرورهای GitHub Actions:
 # - نصب خودکار پایتون و موتور هوش مصنوعی Ollama روی سرور اوبونتو
 # - کش کردن مدل زبانی (Qwen 2.5 / DeepSeek-R1) برای عدم نیاز به دانلود مکرر
-# - زمان‌بندی هر ۵ ساعت (cron) همراه با concurrency بدون وقفه (zero downtime)
+# - زمان‌بندی هر ۶ ساعت (cron) همراه با concurrency بدون وقفه (zero downtime)
 # - اجرای ناظر (supervisor) جهت راه‌اندازی مجدد خودکار در صورت بروز خطا
+#
+# هماهنگی زمان‌ها (مهم): سقف قانونی هر Job در گیت‌هاب ۳۶۰ دقیقه است و زمان
+# setup (نصب، کش مدل، دانلود) هم جزو همان ۳۶۰ دقیقه حساب می‌شود. پس رفتار ایمن
+# مهلت «JOB_TIMEOUT_MINUTES = ۳۴۰» از شروع واقعی جاب است، نه ۳۵۰: ده دقیقه
+# حاشیه امن زیر timeout-minutes یامل برای خروج تمیز ناظر و خاموش‌شدن درست است،
+# پس جاب با هیچ setup ـی (حتی ۴۰ دقیقه) کشته نمی‌شود و از timeout رد نمی‌شود.
+# اولین قدم اجرا (Checkout) زمان شروع جاب را در JOB_START_EPOCH می‌نویسد و
+# ناظر مهلت را از آن حساب می‌کند. خالی‌ماندن بین دو Job حدود ۲۰ دقیقه است
+# (پایان ۳۴۰، کرون بعدی ۳۶۰) و نگهبان سن پیام (۹۰ دقیقه) آن را کامل می‌پوشاند.
+# BOT_JOB_MINUTES فقط سقف پشتیبانِ عمر ناظر است و نباید از JOB_TIMEOUT_MINUTES
+# بزرگ‌تر شود. BOT_RUN_MINUTES سقف هر اجرای تکیِ ربات داخل همین Job است و
+# نباید از BOT_JOB_MINUTES بزرگ‌تر باشد.
 # ==============================================================================
 
 on:
   push:
     branches: [main]
   schedule:
-    - cron: '0 */5 * * *'
+    # هر ۶ ساعت: ۰۰:۰۰، ۰۶:۰۰، ۱۲:۰۰، ۱۸:۰۰ UTC — هم‌فاصله با عمر هر Job
+    - cron: '0 */6 * * *'
   workflow_dispatch:
 
 # فقط یک نمونه هم‌زمان؛ نمونه بعدی در صف انتظار می‌ماند تا بلافاصله جایگزین شود
@@ -34,15 +47,21 @@ jobs:
       MODEL_NAME: hf.co/igorls/gemma-4-12B-it-heretic-GGUF:Q4_K_M
       OLLAMA_HOST: http://127.0.0.1:11434
       OLLAMA_KEEP_ALIVE: 6h
-      NUM_CTX: "4096"
-      MAX_TOKENS: "1024"
+      NUM_CTX: "8192"            # پنجرهٔ کانتکست؛ با ۴۰۹۶ پیام نصفه می‌شد
+      MAX_TOKENS: "4096"         # سقف هر دور تولید؛ با ۱۰۲۴ پاسخ وسط جمله قطع می‌شد (ادامهٔ خودکار هم هست)
       TEMPERATURE: "0.4"
       DEFAULT_PERSONA: "joker"
       MAX_HISTORY_TURNS: "15"
-      BOT_RUN_MINUTES: "320"      # هر ران ۵ ساعت و ۲۰ دقیقه کار می‌کند
-      BOT_JOB_MINUTES: "335"      # کل عمر این جاب حداکثر ۵ ساعت و ۳۵ دقیقه
+      BOT_RUN_MINUTES: "315"      # هر ران حداکثر ۵ ساعت و ۱۵ دقیقه کار می‌کند
+      BOT_JOB_MINUTES: "325"      # کل عمر ناظر از شروع ربات: ۵ ساعت و ۲۵ دقیقه (setup جدا حساب می‌شود)
 
     steps:
+      - name: Record job start time
+        id: job_start
+        run: |
+          echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
+          date -u +%H:%M:%S
+
       - name: Checkout Repository
         uses: actions/checkout@v4
 
@@ -148,6 +167,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           CHECK_UPDATES: "1"
+          JOB_START_EPOCH: ${{ steps.job_start.outputs.epoch }}
+          JOB_TIMEOUT_MINUTES: "340"   # ۱۰ دقیقه زیر timeout-minutes (۳۵۰): حاشیه امن خروج تمیز
         run: bash scripts/run_bot.sh
 
       - name: Show Ollama logs on failure

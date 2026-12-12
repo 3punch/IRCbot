@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     # سقف کل مدت تولید پاسخ به ثانیه (۰ = بدون سقف)؛ محافظت در برابر مدل‌های بسیار
     # کندی که جریان را «چک» و بی‌پایان ادامه می‌دهند و قفل چت را آزاد نمی‌کنند
     stream_total_timeout: int = Field(default=0, ge=0, le=7200, alias="STREAM_TOTAL_TIMEOUT")
+    # [کامل‌کردن پاسخ بریده] اگر پاسخ با سقف توکن بریده شود، چند بار خودکار ادامه
+    # داده شود (هر بار با سقف دوبرابر تا ۳۲۷۶۸). ۰ = خاموش؛ پیش‌فرض ۳ بار.
+    stream_max_continuations: int = Field(default=3, ge=0, le=10, alias="STREAM_MAX_CONTINUATIONS")
 
     # کلید اختیاری API ابری پرسرعت (مانند Groq یا OpenRouter برای سرعت زیر ثانیه)
     api_key: str = Field(default="", alias="API_KEY")
@@ -97,6 +100,17 @@ class Settings(BaseSettings):
 
     # مدت زمان اجرای ربات به دقیقه (صفر = بدون محدودیت، برای اجرای ۲۴ ساعته روی GitHub Actions)
     run_duration_minutes: float = Field(default=0.0, ge=0.0, alias="RUN_DURATION_MINUTES")
+
+    # [نگهبان سن پیام] پیام‌هایی که بیش از این تعداد ثانیه پیش فرستاده شده‌اند
+    # هنگام تعویض Job صف تلگرام می‌مانند (drop_pending_updates=False). خالی‌ماندن
+    # بین دو Job در Actions حدود ۲۰ دقیقه است (پایان تمیز ساعت ۳۴۰ از شروع
+    # فعلی، کرون بعدی ساعت ۳۶۰) و شروع polling اجرای بعدی هم یک setup به آن
+    # اضافه می‌شود؛ با بدترین setup پیش‌بینی‌شده (۴۰ دقیقه) پیامِ درست سرِ
+    # تحویل موقع اولین polling نزدیک ۶۰ دقیقه عمر دارد. پس سقف ۹۰ دقیقه
+    # (۵۴۰۰ ثانیه) گذاشته شده تا پیام صف تعویض اشتباهی دور ریخته نشود؛ سقف
+    # ۶۰۰ ثانیه پیام ۱۰ دقیقه‌ایِ کل دوره تعویض را هم رد می‌کرد.
+    # ۰ = نگهبان خاموش (همه پیام‌ها پردازش می‌شوند).
+    max_update_age_seconds: int = Field(default=5400, ge=0, le=86400, alias="MAX_UPDATE_AGE_SECONDS")
 
     # تنظیمات کلاینت IRC
     irc_enabled: bool = Field(default=False, alias="IRC_ENABLED")

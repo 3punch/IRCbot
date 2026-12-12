@@ -3,19 +3,37 @@
 # اسکریپت سرپرست اجرای ۲۴/۷ ربات تلگرام داخل GitHub Actions
 #
 # ۱) اجرای خودکار و پیوسته ربات؛ در صورت کرش بلافاصله دوباره بالا می‌آید.
-# ۲) قبل از رسیدن به سقف ۶ ساعته‌ی GitHub Actions، خودش تمیز خارج می‌شود تا
-#    Job بعدی (که در صف concurrency منتظر است) بدون وقفه جایش را بگیرد.
+# ناظر:
+# - مهلت واقعی را از زمان شروع جاب (JOB_START_EPOCH، ثبت‌شده در اولین قدم)
+#   با JOB_TIMEOUT_MINUTES حساب می‌کند؛ پس هر setup ـی — حتی دانلود مدل در
+#   ۴۰ دقیقه — نمی‌تواند جاب را از timeout-minutes گیت‌هاب رد کند و کشته شود.
+#   JOB_TIMEOUT_MINUTES ده دقیقه زیر timeout-minutes یامل (۳۵۰) است (۳۴۰):
+#   این حاشیه امن برای خروج تمیز ناظر و خاموش‌شدن جاری است، نه پایان کار در
+#   همان دقیقه ۳۵۰. پیام‌های صف تلگرام بین دو Job حدود ۲۰ دقیقه می‌مانند
+#   (پایان ۳۴۰، کرون بعدی ۳۶۰) که با نگهبان سن پیام (۹۰ دقیقه) پوشیده است.
+# - BOT_JOB_MINUTES فقط سقف پشتیبان عمر ناظر است (از شروع خودش) تا اگر زمان
+#   شروع جاب در دسترس نبود، باز هم بیرون ۳۴۰ دقیقه بایستد.
+# - BOT_RUN_MINUTES سقف هر اجرای تکیِ ربات است و از BOT_JOB_MINUTES بزرگ‌تر نیست.
 # ۳) در صورت دریافت کامیت جدید روی main، ربات فوراً خارج می‌شود تا نسخه جدید
 #    با تغییرات تازه بالا بیاید.
 # ==============================================================================
 
 set -u
 
-BOT_RUN_MINUTES="${BOT_RUN_MINUTES:-320}"
-BOT_JOB_MINUTES="${BOT_JOB_MINUTES:-335}"
+BOT_RUN_MINUTES="${BOT_RUN_MINUTES:-315}"
+BOT_JOB_MINUTES="${BOT_JOB_MINUTES:-325}"
+# سقف خارجی جاب (دقیقه) و زمان شروع واقعی جاب (epoch ثانیه)؛ هر دو از YAML می‌آیند.
+# JOB_TIMEOUT_MINUTES ده دقیقه زیر timeout-minutes یامل (۳۵۰) است تا ناظر
+# پیش از رد شدن جاب فرصت خروج تمیز داشته باشد.
+# اگر JOB_START_EPOCH نباشد/خراب باشد، مهلت از BOT_JOB_MINUTES از شروع همین ناظر حساب می‌شود.
+JOB_TIMEOUT_MINUTES="${JOB_TIMEOUT_MINUTES:-340}"
+JOB_START_EPOCH="${JOB_START_EPOCH:-}"
 CHECK_UPDATES="${CHECK_UPDATES:-1}"
 
-job_deadline=$(( $(date +%s) + BOT_JOB_MINUTES * 60 ))
+case "$JOB_START_EPOCH" in
+  ''|*[!0-9]*) job_deadline=$(( $(date +%s) + BOT_JOB_MINUTES * 60 )) ;;
+  *) job_deadline=$(( JOB_START_EPOCH + JOB_TIMEOUT_MINUTES * 60 )) ;;
+esac
 attempt=0
 backoff=5
 

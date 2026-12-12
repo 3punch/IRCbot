@@ -54,6 +54,8 @@ def test_new_settings_defaults():
     assert settings.max_saved_sessions == 5000
     assert settings.irc_allowed_nicks == ""
     assert settings.run_duration_minutes == 0.0
+    # نگهبان سن پیام: ۹۰ دقیقه — خالی‌ماندن بین دو Job (~۲۰ دقیقه) + بدترین setup (۴۰ دقیقه)
+    assert settings.max_update_age_seconds == 5400
 
 
 def test_settings_reject_negative_limits():

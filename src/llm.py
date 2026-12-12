@@ -86,6 +86,18 @@ def extract_thinking(raw_text: str) -> tuple[str | None, str]:
 _OPEN_THINK_TAG = chr(60) + "think" + chr(62)
 _CLOSE_THINK_TAG = chr(60) + "/think" + chr(62)
 
+# حداکثر دفعات ادامه‌دادن پاسخ بریده‌شده با سقف توکن؛ هر بار سقف دوبرابر می‌شود
+# (با سفت‌بستنِ سقفِ ادامه، پاسخ عملاً می‌تواند تا چند برابر سقف اولیه کامل شود)
+MAX_STREAM_CONTINUATIONS = 3
+
+
+def _is_truncated_meta(meta: dict[str, Any] | None) -> bool:
+    """آیا جریان با سقف توکن بریده شده است (نه تمام‌شدهٔ طبیعی)؟"""
+    if not meta:
+        return False
+    reason = meta.get("done_reason")
+    return isinstance(reason, str) and reason.lower() == "length"
+
 
 def strip_thinking_partial(raw_text: str) -> str:
     """
@@ -146,6 +158,11 @@ async def iter_ollama_deltas(
                 yield _CLOSE_THINK_TAG
                 thinking_open = False
             if meta is not None:
+                # دلیل پایان تولید: stop یعنی مدل خودش تمام کرد، length یعنی به
+                # سقف توکن (num_predict) خورد و وسط جمله برید؛ برای ادامه‌دادن لازم است
+                done_reason = data.get("done_reason")
+                if isinstance(done_reason, str) and done_reason:
+                    meta["done_reason"] = done_reason
                 eval_count = data.get("eval_count")
                 eval_duration = data.get("eval_duration")
                 if isinstance(eval_count, int):
@@ -210,6 +227,11 @@ async def iter_openai_sse_deltas(
         choices = data.get("choices") or []
         if not choices or not isinstance(choices[0], dict):
             continue
+        # دلیل پایان تولید در API ابری: stop = تمام‌شده، length = بریده‌شده با سقف توکن
+        if meta is not None:
+            finish_reason = choices[0].get("finish_reason")
+            if isinstance(finish_reason, str) and finish_reason:
+                meta["done_reason"] = finish_reason
         delta_obj = choices[0].get("delta")
         if not isinstance(delta_obj, dict):
             continue
@@ -360,52 +382,107 @@ async def stream_generate(
     api_base_url: str = "",
     api_model: str = "",
     meta: dict[str, Any] | None = None,
+    max_continuations: int | None = None,
 ) -> AsyncIterator[str]:
-    """
-    پاسخ مدل را به صورت جریانی (تکه‌تکه) تولید می‌کند.
-
-    مانند chat_generate ابتدا API ابری امتحان می‌شود، اما بازگشت به اولاما فقط تا وقتی
-    مجاز است که هنوز هیچ تکه‌ای تحویل داده نشده باشد؛ وگرنه کاربر متن تکراری می‌دید.
-
-    اگر ``meta`` داده شود، آمار تولید (شمار توکن و مدت زمان) در آن پر می‌شود.
-    """
-    if api_key:
-        target_api_model = api_model or "llama-3.3-70b-versatile"
-        target_base_url = api_base_url or "https://api.groq.com/openai/v1"
+    target_api_model = api_model or "llama-3.3-70b-versatile"
+    target_base_url = api_base_url or "https://api.groq.com/openai/v1"
+    use_api = bool(api_key)
+    if use_api:
         log.info("درخواست جریانی به API ابری پرسرعت (%s)...", target_api_model)
-        started = False
-        try:
-            async for delta in _stream_api(
-                base_url=target_base_url,
-                api_key=api_key,
-                model=target_api_model,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                timeout=_api_timeout(timeout),
-                meta=meta,
-            ):
-                started = True
-                yield delta
-            return
-        except Exception as exc:
-            if started:
-                raise
-            log.warning("فراخوانی جریانی API ابری ناموفق بود (%s)؛ انتقال به Ollama محلی...", exc)
 
-    async for delta in _stream_ollama(
-        host=host,
-        model=model,
-        messages=messages,
-        temperature=temperature,
-        top_p=top_p,
-        max_tokens=max_tokens,
-        num_ctx=num_ctx,
-        timeout=timeout,
-        keep_alive=keep_alive,
-        meta=meta,
-    ):
-        yield delta
+    received: list[str] = []
+    current_messages = list(messages)
+    current_max = max_tokens
+    if max_continuations is None:
+        continuations_left = MAX_STREAM_CONTINUATIONS
+    else:
+        continuations_left = max(0, min(int(max_continuations), 10))
+    total_eval: int | None = None
+    started_any = False
+
+    while True:
+        round_meta: dict[str, Any] = {}
+        round_deltas: list[str] = []
+        try:
+            if use_api:
+                async for delta in _stream_api(
+                    base_url=target_base_url,
+                    api_key=api_key,
+                    model=target_api_model,
+                    messages=current_messages,
+                    temperature=temperature,
+                    max_tokens=current_max,
+                    timeout=_api_timeout(timeout),
+                    meta=round_meta,
+                ):
+                    started_any = True
+                    round_deltas.append(delta)
+                    yield delta
+            else:
+                async for delta in _stream_ollama(
+                    host=host,
+                    model=model,
+                    messages=current_messages,
+                    temperature=temperature,
+                    top_p=top_p,
+                    max_tokens=current_max,
+                    num_ctx=num_ctx,
+                    timeout=timeout,
+                    keep_alive=keep_alive,
+                    meta=round_meta,
+                ):
+                    started_any = True
+                    round_deltas.append(delta)
+                    yield delta
+        except Exception as exc:
+            # انتقال به Ollama فقط وقتی مجاز است که هنوز هیچ تکه‌ای تحویل داده نشده باشد
+            if use_api and not started_any:
+                log.warning("فراخوانی جریانی API ابری ناموفق بود (%s)؛ انتقال به Ollama محلی...", exc)
+                use_api = False
+                continue
+            raise
+
+        round_text = "".join(round_deltas)
+        received.append(round_text)
+        if meta is not None:
+            round_eval = round_meta.get("eval_count")
+            if isinstance(round_eval, int) and round_eval > 0:
+                total_eval = round_eval if total_eval is None else total_eval + round_eval
+                meta["eval_count"] = total_eval
+            round_dur = round_meta.get("eval_duration")
+            if isinstance(round_dur, int) and round_dur > 0:
+                prev_dur = meta.get("eval_duration")
+                meta["eval_duration"] = round_dur if not isinstance(prev_dur, int) else prev_dur + round_dur
+            reason = round_meta.get("done_reason")
+            if isinstance(reason, str) and reason:
+                meta["done_reason"] = reason
+            for key in ("prompt_eval_count", "total_duration", "load_duration"):
+                if isinstance(round_meta.get(key), int):
+                    meta[key] = round_meta[key]
+        if not round_deltas or not round_text.strip():
+            break
+        if not _is_truncated_meta(round_meta) or continuations_left <= 0:
+            break
+        continuations_left -= 1
+        current_max = min(current_max * 2, 32768)
+        partial_raw = "".join(received)
+        cont_messages = list(messages)
+        cont_messages.append({"role": "assistant", "content": partial_raw})
+        cont_messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "پاسخ قبلی به خاطر رسیدن به سقف طول ناقص ماند و وسط جمله قطع شد. "
+                    "بدون تکرار هیچ بخشی از ابتدا، دقیقاً از همان نقطه ادامه بده و پاسخ را کامل کن."
+                ),
+            }
+        )
+        current_messages = cont_messages
+        log.info(
+            "پاسخ بریده شد (length)؛ ادامه‌دادن — سقف توکن دور بعد: %d، ادامه‌های باقی‌مانده: %d",
+            current_max,
+            continuations_left,
+        )
 
 
 async def check_ollama_health(host: str, timeout: float = 5.0) -> bool:

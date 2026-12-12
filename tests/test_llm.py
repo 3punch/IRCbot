@@ -415,6 +415,115 @@ async def test_iter_openai_sse_deltas_captures_usage():
     assert meta == {"eval_count": 7}
 
 
+@pytest.mark.asyncio
+async def test_iter_ollama_deltas_captures_done_reason_length():
+    lines = [
+        '{"message": {"content": "نیمهٔ پاسخ"}}',
+        '{"done": true, "done_reason": "length", "eval_count": 10}',
+    ]
+    meta: dict = {}
+    deltas = [d async for d in iter_ollama_deltas(_as_lines(lines), meta)]
+    assert deltas == ["نیمهٔ پاسخ"]
+    assert meta["done_reason"] == "length"
+
+
+@pytest.mark.asyncio
+async def test_stream_generate_continues_when_truncated_by_token_limit(monkeypatch):
+    calls: list[list] = []
+
+    async def truncated_once(*args, **kwargs):
+        calls.append(list(kwargs.get("messages") or []))
+        if kwargs.get("meta") is not None:
+            kwargs["meta"]["done_reason"] = "length"
+            kwargs["meta"]["eval_count"] = 4
+        yield "بخش اول پاسخ که بریده شد"
+
+    async def complete_once(*args, **kwargs):
+        calls.append(list(kwargs.get("messages") or []))
+        if kwargs.get("meta") is not None:
+            kwargs["meta"]["done_reason"] = "stop"
+            kwargs["meta"]["eval_count"] = 3
+        yield " و ادامهٔ کامل آن."
+
+    rounds = [truncated_once, complete_once]
+
+    async def fake_ollama(*args, **kwargs):
+        fn = rounds.pop(0) if rounds else complete_once
+        async for d in fn(*args, **kwargs):
+            yield d
+
+    monkeypatch.setattr(llm_module, "_stream_ollama", fake_ollama)
+    meta: dict = {}
+    deltas = [
+        d
+        async for d in stream_generate(
+            host="http://localhost:11434",
+            model="qwen2.5:14b",
+            messages=[{"role": "user", "content": "سلام"}],
+            max_tokens=4,
+            meta=meta,
+        )
+    ]
+    assert "".join(deltas) == "بخش اول پاسخ که بریده شد و ادامهٔ کامل آن."
+    assert meta["done_reason"] == "stop"
+    assert meta["eval_count"] == 7
+    assert len(calls) == 2
+    # دور دوم باید متن بریده را به‌عنوان پیام دستیار داشته باشد، نه از نو شروع کند
+    second = calls[1]
+    assert any(m.get("role") == "assistant" and "بخش اول" in m.get("content", "") for m in second)
+
+
+@pytest.mark.asyncio
+async def test_stream_generate_stops_continuing_at_max_continuations(monkeypatch):
+    call_count = 0
+
+    async def always_truncated(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if kwargs.get("meta") is not None:
+            kwargs["meta"]["done_reason"] = "length"
+        yield "تکه "
+
+    monkeypatch.setattr(llm_module, "_stream_ollama", always_truncated)
+    deltas = [
+        d
+        async for d in stream_generate(
+            host="http://localhost:11434",
+            model="qwen2.5:14b",
+            messages=[{"role": "user", "content": "سلام"}],
+            max_tokens=4,
+            max_continuations=2,
+        )
+    ]
+    # دور اول + ۲ ادامه = ۳ فراخوانی، نه بی‌نهایت
+    assert call_count == 3
+    assert len("".join(deltas)) > 0
+
+
+@pytest.mark.asyncio
+async def test_stream_generate_no_continuation_when_finished_naturally(monkeypatch):
+    call_count = 0
+
+    async def finished(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if kwargs.get("meta") is not None:
+            kwargs["meta"]["done_reason"] = "stop"
+        yield "پاسخ کامل"
+
+    monkeypatch.setattr(llm_module, "_stream_ollama", finished)
+    deltas = [
+        d
+        async for d in stream_generate(
+            host="http://localhost:11434",
+            model="qwen2.5:14b",
+            messages=[{"role": "user", "content": "سلام"}],
+        )
+    ]
+    assert call_count == 1
+    assert "".join(deltas) == "پاسخ کامل"
+
+
 def test_to_openai_messages_converts_ollama_style_images():
     from src.llm import _to_openai_messages
 

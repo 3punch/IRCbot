@@ -11,7 +11,7 @@ import io
 import logging
 import random
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -404,8 +404,42 @@ class TelegramLLMBot:
 
     # ---------------------------------------------------------------- کنترل دسترسی
 
+    async def _drop_stale_update(self, update: Update) -> bool:
+        """پیام کهنه را بی‌پاسخ رها می‌کند؛ True یعنی آپدیت باید متوقف شود.
+
+        با drop_pending_updates=False پیام‌های دورهٔ تعویض Job در صف تلگرام
+        می‌مانند و اجرای بعدی می‌گیردشان. ولی اگر جاب کشته شود یا کش مدل
+        خراب باشد، صف می‌تواند ساعت‌ها پیام کهنه جمع کند؛ اجرای بعدی اگر
+        همه را پردازش کند پشت پاسخ‌های قدیمی گیر می‌کند و تازه‌ها دیر می‌رسند.
+        پس پیامِ قدیمی‌تر از MAX_UPDATE_AGE_SECONDS بی‌صدا رد می‌شود (۰ = خاموش).
+        پیش‌فرض آن (۹۰ دقیقه) از کل دوره تعویض Job بزرگ‌تر است: خالی‌ماندن
+        بین دو Job حدود ۲۰ دقیقه، به‌علاوه بدترین setup پیش‌بینی‌شده ۴۰ دقیقه؛
+        پس اولین پیام صف سالم با عمر نزدیک ۶۰ دقیقه رد نمی‌شود.
+        کلیک دکمه (CallbackQuery) استثناست: تاریخ خودِ کلیک را پیام همراه ندارد
+        و effective_message آن، پیام اصلیِ روزهاست؛ سن پیام اصلی معیار کهنگی
+        کلیک نیست. کلیک تازه روی دکمهٔ قدیمی همیشه عبور می‌کند، و کلیکِ کهنه
+        در صف هم گذرنامهٔ خودِ آپدیت است که PTB پشت سر هم تحویل می‌دهد.
+        """
+        if not self.settings.max_update_age_seconds:
+            return False
+        if update.callback_query is not None:
+            return False
+        message = update.effective_message
+        sent_at = getattr(message, "date", None) if message is not None else None
+        if sent_at is None:
+            return False
+        if sent_at.tzinfo is None:
+            sent_at = sent_at.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - sent_at).total_seconds()
+        if age > self.settings.max_update_age_seconds:
+            log.info("پیام کهنه رد شد (سن %.0f ثانیه؛ سقف %d ثانیه).", age, self.settings.max_update_age_seconds)
+            return True
+        return False
+
     async def _guard_access(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """رد کردن کاربران/چت‌های خارج از allowlist پیش از رسیدن به هر هندلری."""
+        """رد کردن پیام کهنه و کاربر/چت خارج از allowlist پیش از رسیدن به هر هندلری."""
+        if await self._drop_stale_update(update):
+            raise ApplicationHandlerStop
         chat = update.effective_chat
         if chat is None:
             return
@@ -1912,6 +1946,7 @@ class TelegramLLMBot:
                 api_base_url=self.settings.api_base_url,
                 api_model=self.settings.api_model,
                 meta=stream_meta,
+                max_continuations=self.settings.stream_max_continuations,
             )
             stream_iter = stream.__aiter__()
             stall_timeout = float(self.settings.stream_stall_timeout)

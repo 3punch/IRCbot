@@ -110,7 +110,9 @@ class Settings(BaseSettings):
     # را فقط ۲۴ ساعت نگه می‌دارد، پس سقف ۲۴ ساعت (۸۶۴۰۰ ثانیه) عملاً یعنی
     # «هر پیامی که تلگرام تحویل بدهد جواب می‌گیرد» و پیامِ قدیمی‌تر از آن هم
     # دیگر وجود ندارد. ۰ = نگهبان خاموش (همه پیام‌ها پردازش می‌شوند).
-    max_update_age_seconds: int = Field(default=86400, ge=0, le=86400, alias="MAX_UPDATE_AGE_SECONDS")
+    max_update_age_seconds: int = Field(
+        default=86400, ge=0, le=86400, alias="MAX_UPDATE_AGE_SECONDS"
+    )
 
     # تنظیمات کلاینت IRC
     irc_enabled: bool = Field(default=False, alias="IRC_ENABLED")

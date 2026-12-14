@@ -437,7 +437,9 @@ async def stream_generate(
         except Exception as exc:
             # انتقال به Ollama فقط وقتی مجاز است که هنوز هیچ تکه‌ای تحویل داده نشده باشد
             if use_api and not started_any:
-                log.warning("فراخوانی جریانی API ابری ناموفق بود (%s)؛ انتقال به Ollama محلی...", exc)
+                log.warning(
+                    "فراخوانی جریانی API ابری ناموفق بود (%s)؛ انتقال به Ollama محلی...", exc
+                )
                 use_api = False
                 continue
             raise
@@ -452,7 +454,9 @@ async def stream_generate(
             round_dur = round_meta.get("eval_duration")
             if isinstance(round_dur, int) and round_dur > 0:
                 prev_dur = meta.get("eval_duration")
-                meta["eval_duration"] = round_dur if not isinstance(prev_dur, int) else prev_dur + round_dur
+                meta["eval_duration"] = (
+                    round_dur if not isinstance(prev_dur, int) else prev_dur + round_dur
+                )
             reason = round_meta.get("done_reason")
             if isinstance(reason, str) and reason:
                 meta["done_reason"] = reason

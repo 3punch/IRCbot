@@ -1640,9 +1640,7 @@ async def test_stream_stall_watchdog_disabled_by_default(sample_settings, memory
 
 
 @pytest.mark.asyncio
-async def test_slow_first_token_is_not_aborted_by_stall_watchdog(
-    sample_settings, memory_manager
-):
+async def test_slow_first_token_is_not_aborted_by_stall_watchdog(sample_settings, memory_manager):
     """نگهبان سکوت فقط پس از نخستین تکه فعال می‌شود: بارگذاری کند مدل (بی‌خروجیِ
     طولانی در آغاز) نباید پاسخ سالم را با خطای مهلت قطع کند."""
     import asyncio
@@ -1664,9 +1662,7 @@ async def test_slow_first_token_is_not_aborted_by_stall_watchdog(
     placeholder.message_id = 77
     mock_bot.send_message.return_value = placeholder
 
-    with patch(
-        "src.telegram_bot.stream_generate", side_effect=lambda *a, **k: slow_start_stream()
-    ):
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: slow_start_stream()):
         await asyncio.wait_for(bot.handle_text_message(update, context), timeout=10)
 
     edit_texts = [c[1]["text"] for c in mock_bot.edit_message_text.call_args_list]

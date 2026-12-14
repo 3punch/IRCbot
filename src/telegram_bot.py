@@ -433,7 +433,11 @@ class TelegramLLMBot:
             sent_at = sent_at.replace(tzinfo=timezone.utc)
         age = (datetime.now(timezone.utc) - sent_at).total_seconds()
         if age > self.settings.max_update_age_seconds:
-            log.info("پیام کهنه رد شد (سن %.0f ثانیه؛ سقف %d ثانیه).", age, self.settings.max_update_age_seconds)
+            log.info(
+                "پیام کهنه رد شد (سن %.0f ثانیه؛ سقف %d ثانیه).",
+                age,
+                self.settings.max_update_age_seconds,
+            )
             return True
         return False
 

@@ -417,7 +417,7 @@ async def test_drop_stale_update_rejects_old_message(sample_settings, memory_man
 
     bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
     update, mock_bot = _private_update(chat_id=555, user_id=111, message_id=1, text="سلام")
-    update.message.date = datetime.now(timezone.utc) - timedelta(hours=2)  # پیرتر از سقف ۹۰ دقیقه
+    update.message.date = datetime.now(timezone.utc) - timedelta(days=2)  # پیرتر از سقف ۲۴ ساعت
     update.effective_message.date = update.message.date
 
     with pytest.raises(ApplicationHandlerStop):
@@ -428,7 +428,7 @@ async def test_drop_stale_update_rejects_old_message(sample_settings, memory_man
 
 @pytest.mark.asyncio
 async def test_drop_stale_update_accepts_message_from_handover_gap(sample_settings, memory_manager):
-    """پیام صفِ تعویض سالم رد نمی‌شود؛ سن آن نزدیک ۶۰ دقیقه است، سقف پیش‌فرض ۹۰ دقیقه."""
+    """پیام صفِ تعویض سالم رد نمی‌شود؛ سن آن نزدیک ۶۰ دقیقه است، سقف پیش‌فرض ۲۴ ساعت."""
     from datetime import datetime, timedelta, timezone
 
     bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
@@ -449,10 +449,25 @@ async def test_drop_stale_update_disabled_with_zero(sample_settings, memory_mana
     bot_settings = sample_settings.model_copy(update={"max_update_age_seconds": 0})
     bot = TelegramLLMBot(settings=bot_settings, memory=memory_manager)
     update, mock_bot = _private_update(chat_id=555, user_id=111, message_id=1, text="سلام")
-    update.message.date = datetime.now(timezone.utc) - timedelta(days=1)
+    update.message.date = datetime.now(timezone.utc) - timedelta(days=3)
     update.effective_message.date = update.message.date
 
     await bot._guard_access(update, MagicMock())
+
+    mock_bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_drop_stale_update_keeps_message_from_long_outage(sample_settings, memory_manager):
+    """فاصلهٔ واقعی بین دو ران تا حدود ۲۰ ساعت دیده شده؛ چنین پیامی نباید دور ریخته شود."""
+    from datetime import datetime, timedelta, timezone
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=555, user_id=111, message_id=1, text="سلام")
+    update.message.date = datetime.now(timezone.utc) - timedelta(hours=20)
+    update.effective_message.date = update.message.date
+
+    await bot._guard_access(update, MagicMock())  # نباید ApplicationHandlerStop بدهد
 
     mock_bot.send_message.assert_not_called()
 

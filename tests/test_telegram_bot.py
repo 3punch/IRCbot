@@ -331,6 +331,61 @@ async def test_concurrent_messages_for_same_chat_are_serialized(sample_settings,
     assert roles == ["user", "assistant", "user", "assistant"]
 
 
+@pytest.mark.asyncio
+async def test_queued_message_gets_queue_position_notice(sample_settings, memory_manager):
+    """پیام دومی که پشت پیام در حال پردازش همان چت در صف می‌ماند،
+    همان لحظه پیام «نوبتت در صف: ۱» می‌گیرد."""
+    import asyncio
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    chat_id = 4322
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    def make_update(message_id: int, text: str):
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_chat.type = "private"
+        update.message.message_id = message_id
+        update.message.text = text
+        mock_bot = AsyncMock()
+        mock_bot.username = "testbot"
+        mock_bot.id = 9999
+        placeholder = MagicMock()
+        placeholder.message_id = message_id + 100
+        mock_bot.send_message.return_value = placeholder
+        update.get_bot.return_value = mock_bot
+        return update, mock_bot
+
+    async def fake_stream(**kwargs):
+        if not started.is_set():
+            started.set()
+            await release.wait()
+        yield "پاسخ"
+
+    context = MagicMock()
+    first, _ = make_update(1, "پرسش اول")
+    second, second_bot = make_update(2, "پرسش دوم")
+
+    with patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream()):
+        first_task = asyncio.create_task(bot.handle_text_message(first, context))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        second_task = asyncio.create_task(bot.handle_text_message(second, context))
+        for _ in range(100):
+            texts = [c[1]["text"] for c in second_bot.send_message.call_args_list]
+            if any("نوبتت در صف: ۱" in t for t in texts):
+                break
+            await asyncio.sleep(0.01)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first_task, second_task), timeout=5)
+
+    queued_texts = [c[1]["text"] for c in second_bot.send_message.call_args_list]
+    assert any("نوبتت در صف: ۱" in t for t in queued_texts)
+    # شمارندهٔ صف پس از پایان کار خالی می‌شود
+    assert bot._queue_waiters == {}
+
+
 def test_retry_after_seconds_handles_int_and_timedelta():
     from datetime import timedelta
 

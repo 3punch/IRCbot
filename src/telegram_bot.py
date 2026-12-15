@@ -115,6 +115,9 @@ START_FOOTERS = (
     "💬 قانون ما ساده‌ست: تو بپرس، من پاسخ بدم، تو بخندی 🤝",
 )
 
+# پیام نوبت در صف وقتی پیام تازه‌ای در حالی می‌رسد که ربات هنوز مشغول پیام قبلیِ همین چت است
+QUEUE_WAITING_MESSAGE = "⏳ پیامت رو دیدم! بزودی جوابش رو می‌دم؛ نوبتت در صف: {position}"
+
 # پیام «در حال فکر کردن» حین استریم (هر بار یکی از این‌ها)
 THINKING_PLACEHOLDERS = (
     "⏳ در حال فکر کردن…",
@@ -225,6 +228,8 @@ class TelegramLLMBot:
         self.app: Application | None = None
         # هر چت قفل خودش را دارد تا پیام‌های هم‌زمان چند فراخوانی موازی مدل نسازند
         self._chat_locks: dict[int, asyncio.Lock] = {}
+        # تعداد پیام‌های در انتظار هر چت؛ برای گفتن «نوبتت در صف: N» به پیام‌های تازه
+        self._queue_waiters: dict[int, int] = {}
         # گزینه‌های فعلی /model برای هر چت؛ callback_data تلگرام محدود به ۶۴ بایت است
         self._model_choices: dict[int, list[str]] = {}
         # آخرین جوک گفته‌شده تا /joke پشت‌سرهم یک جوک را تکرار نکند
@@ -263,6 +268,14 @@ class TelegramLLMBot:
             lock = asyncio.Lock()
             self._chat_locks[chat_id] = lock
         return lock
+
+    def _leave_queue(self, chat_id: int) -> None:
+        """کم کردن شمارندهٔ منتظران چت وقتی پیامی از صف به پردازش رسید."""
+        remaining = self._queue_waiters.get(chat_id, 0) - 1
+        if remaining > 0:
+            self._queue_waiters[chat_id] = remaining
+        else:
+            self._queue_waiters.pop(chat_id, None)
 
     async def _call_with_retry(self, method: Any, **kwargs: Any) -> Any:
         """فراخوانی متد Bot با صبر و تلاش دوباره در محدودیت نرخ یا خطای موقت شبکه.
@@ -1721,8 +1734,31 @@ class TelegramLLMBot:
     ) -> None:
         """قفل چت و فرستادن متن (و در صورت وجود تصویر) به مدل."""
         # پیام‌های هم‌زمان یک چت پشت سر هم پردازش می‌شوند تا چند فراخوانی موازی مدل
-        # ساخته نشود و ترتیب پرسش/پاسخ در حافظه به‌هم نریزد
-        async with self._lock_for(chat_id):
+        # ساخته نشود و ترتیب پرسش/پاسخ در حافظه به‌هم نریزد.
+        # اگر هنگام رسیدن پیام، ربات مشغول پیام قبلی همان چت باشد، همان لحظه
+        # شمارهٔ نوبت در صف را به کاربر می‌گوییم تا نداند پیامش گم شده است.
+        lock = self._lock_for(chat_id)
+        waited = False
+        if lock.locked():
+            waited = True
+            position = self._queue_waiters.get(chat_id, 0) + 1
+            self._queue_waiters[chat_id] = position
+            message = update.message
+            await self._send_safe_message(
+                update,
+                QUEUE_WAITING_MESSAGE.format(position=to_persian_digits(position)),
+                reply_to_message_id=message.message_id if message is not None else None,
+            )
+        try:
+            await lock.acquire()
+        except BaseException:
+            if waited:
+                self._leave_queue(chat_id)
+            raise
+        if waited:
+            # از این لحظه این پیام پردازش می‌شود، نه در صف منتظر است
+            self._leave_queue(chat_id)
+        try:
             # ری‌اکشن «دیدم!» به پیام کاربر؛ نشانهٔ زندهٔ شروع پردازش
             start_reaction = self._reaction_for_message(user_text, "start", chat_id=chat_id)
             await self._react(update, start_reaction)
@@ -1745,6 +1781,8 @@ class TelegramLLMBot:
                 messages=messages,
                 active_model=active_model,
             )
+        finally:
+            lock.release()
 
     @staticmethod
     def _attach_images(messages: list[dict[str, Any]], images: list[str]) -> None:

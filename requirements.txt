@@ -16,7 +16,7 @@ piper-tts==1.9.2
 
 # Web Dashboard (chat in the browser + session management)
 fastapi==0.165.0
-uvicorn==0.55.0
+uvicorn==0.58.0
 
 # Configuration & Data Validation
 pydantic==2.14.4

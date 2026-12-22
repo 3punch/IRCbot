@@ -8,7 +8,7 @@
 python-telegram-bot==21.4
 
 # HTTP client برای Ollama و کاوش سلامت
-httpx==0.28.1
+httpx==0.29.0
 
 # Local audio (STT: faster-whisper, TTS: Piper) — no external API
 faster-whisper==1.2.1

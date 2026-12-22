@@ -95,7 +95,7 @@ jobs:
 
       - name: Restore model from cache
         id: model_cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.ollama/models
           key: ${{ steps.model_key.outputs.key }}-v1
@@ -104,7 +104,7 @@ jobs:
             ollama-
 
       - name: Restore local audio models from cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ircbot
           key: audio-models-${{ vars.STT_MODEL || 'small' }}-${{ vars.TTS_VOICE || 'fa_IR-amir-medium' }}-v1

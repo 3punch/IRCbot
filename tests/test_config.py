@@ -65,3 +65,18 @@ def test_settings_reject_negative_limits():
         Settings(run_duration_minutes=-5, _env_file=None)
     with pytest.raises(ValidationError):
         Settings(max_saved_sessions=-1, _env_file=None)
+
+
+def test_audio_and_rag_defaults():
+    settings = Settings(_env_file=None)
+    assert settings.audio_cache_dir == "~/.cache/ircbot"
+    assert settings.rag_max_chunks == 2000
+    assert settings.log_level == "INFO"
+
+
+def test_validation_rejects_bad_values():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Settings(irc_port=70000, _env_file=None)
+    assert Settings(log_level="debug", _env_file=None).log_level == "DEBUG"

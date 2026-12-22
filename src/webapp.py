@@ -4,6 +4,11 @@
 - چت با استریم زندهٔ پاسخ (SSE) از همان موتور LLM و حافظه
 - مدیریت شخصیت‌ها و واقعیت‌های ماندگار (/remember معادل وب)
 - نمایش وضعیت مدل، سرعت تولید توکن و حالت دمو وقتی مدلی در دسترس نیست
+
+امنیت:
+- احراز هویت اختیاری با هدر ``X-Web-Token`` (مقایسهٔ زمان‌ثابت)
+- محدودیت حجم بدنه و طول فیلدها برای جلوگیری از مصرف بی‌رویهٔ حافظه/CPU
+- هدرهای امنیتی (CSP، nosniff، ضدiframe) و ممنوعیت کش برای APIها
 """
 
 from __future__ import annotations
@@ -12,6 +17,7 @@ import asyncio
 import json
 import logging
 import re
+import secrets
 import time
 from pathlib import Path
 from typing import Any
@@ -20,12 +26,20 @@ from typing import Any
 # `from __future__ import annotations` فرستاده‌شدن آن‌ها به داخل تابع باعث می‌شود
 # FastAPI نتواند نوع Request را حل کند و آن را پارامتر کوئری تلقی کند!
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.security.api_key import APIKeyHeader
+from fastapi.staticfiles import StaticFiles
 
+from src import __version__
 from src.audio import AudioError, synthesize_speech, transcribe_audio
 from src.config import Settings
-from src.llm import stream_generate
+from src.llm import LLMError, stream_generate
 from src.memory import MAX_FACTS_PER_SESSION, MemoryManager
 from src.moods import get_mood, list_moods, random_mood
 from src.personas import PERSONAS, get_persona, list_personas
@@ -45,6 +59,30 @@ DEMO_CHUNK_DELAY = 0.03
 OLLAMA_PROBE_CACHE_SECONDS = 10.0
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+# محدودیت‌های ورودی (بایت/کاراکتر)
+MAX_REQUEST_BYTES = 20 * 1024 * 1024  # سقف کلی بدنهٔ HTTP
+MAX_JSON_BYTES = 512 * 1024  # سقف بدنهٔ JSON (متن دانش تا ۲۰۰ هزار کاراکتر)
+MAX_STT_BYTES = 15 * 1024 * 1024
+MAX_TTS_CHARS = 4096
+MAX_FACT_CHARS = 500
+MAX_KNOWLEDGE_TEXT_CHARS = 200_000
+MAX_SOURCE_CHARS = 120
+MAX_QUERY_CHARS = 2000
+MIN_SEARCH_K = 1
+MAX_SEARCH_K = 10
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "microphone=(self), camera=(), geolocation=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    ),
+}
 
 
 # ============================================================ حالت دمو (بدون مدل)
@@ -106,14 +144,23 @@ async def _probe_ollama(host: str) -> bool:
         return False
 
 
+def _with_security_headers(response: Response) -> Response:
+    for key, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(key, value)
+    return response
+
+
 # ============================================================ ساخت اپلیکیشن
-def create_app(settings: Settings, memory: MemoryManager):
+def create_app(settings: Settings, memory: MemoryManager) -> FastAPI:
     """ساخت اپ FastAPI داشبورد با تنظیمات و حافظهٔ داده‌شده."""
-    app = FastAPI(title="IRCbot Dashboard", docs_url=None, redoc_url=None)
+    app = FastAPI(title="IRCbot Dashboard", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.started_at = time.time()
     app.state.ollama_cache: tuple[float, bool] = (0.0, False)
+    app.state.ollama_probe_lock = asyncio.Lock()
     # پایگاه دانش RAG چت وب (ایندکس متن + جست‌وجوی TF-IDF محلی)
-    knowledge = KnowledgeStore(chunk_size=settings.rag_chunk_size)
+    knowledge = KnowledgeStore(
+        chunk_size=settings.rag_chunk_size, max_chunks=settings.rag_max_chunks
+    )
 
     def quiz_engine() -> QuizEngine:
         """موتور مسابقهٔ تازه برای هر درخواست.
@@ -130,15 +177,103 @@ def create_app(settings: Settings, memory: MemoryManager):
 
     token_scheme = APIKeyHeader(name="X-Web-Token", auto_error=False)
 
-    async def check_token(request: Request, supplied: str | None = Depends(token_scheme)) -> None:
-        """محافظ اختیاری API با توکن WEB_TOKEN (خالی = باز)."""
+    async def check_token(supplied: str | None = Depends(token_scheme)) -> None:
+        """محافظ اختیاری API با هدر X-Web-Token (خالی = باز).
+
+        توکن فقط از هدر خوانده می‌شود، نه query string؛ توکن در URL در تاریخچهٔ
+        مرورگر، لاگ پروکسی و Referer نشت می‌کند. مقایسه زمان‌ثابت است.
+        """
         if not settings.web_token:
             return
-        from_query = request.query_params.get("token") or ""
-        if (supplied or "") != settings.web_token and from_query != settings.web_token:
+        expected = settings.web_token.encode("utf-8")
+        provided = (supplied or "").encode("utf-8")
+        if not provided or not secrets.compare_digest(provided, expected):
             raise HTTPException(status_code=401, detail="توکن داشبورد نادرست است.")
 
-    # ---------------------------------------------------------------- صفحهٔ اصلی
+    # ---------------------------------------------------------------- میان‌افزارها
+    @app.middleware("http")
+    async def security_and_limits(request: Request, call_next):
+        """سقف حجم بدنه + هدرهای امنیتی + ممنوعیت کش پاسخ‌های API."""
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > MAX_REQUEST_BYTES:
+                    return _with_security_headers(
+                        JSONResponse(status_code=413, content={"detail": "حجم درخواست زیاد است."})
+                    )
+            except ValueError:
+                return _with_security_headers(
+                    JSONResponse(status_code=400, content={"detail": "هدر Content-Length نامعتبر."})
+                )
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return _with_security_headers(response)
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+        """خطای پیش‌بینی‌نشده: جزئیات در لاگ، پاسخ عمومی به کاربر."""
+        log.exception(
+            "خطای پیش‌بینی‌نشده در درخواست %s %s: %s", request.method, request.url.path, exc
+        )
+        return _with_security_headers(
+            JSONResponse(status_code=500, content={"detail": "خطای داخلی سرور."})
+        )
+
+    # فایل‌های استاتیک داشبورد (JS/CSS جدا از HTML برای CSP سخت‌گیرانه‌تر و کش بهتر)
+    if WEB_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+    # ---------------------------------------------------------------- ابزارهای ورودی
+    async def _read_body(request: Request, limit: int) -> bytes:
+        """خواندن بدنه با سقف بایت (حتی وقتی Content-Length نیست یا دروغ است)."""
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > limit:
+                raise HTTPException(status_code=413, detail="حجم درخواست زیاد است.")
+            body.extend(chunk)
+        return bytes(body)
+
+    async def _json_object(request: Request, *, allow_empty: bool = False) -> dict[str, Any]:
+        """خواندن بدنهٔ JSON به‌صورت شیء؛ خطای قالب/نوع با کد ۴۰۰ برمی‌گردد."""
+        raw = await _read_body(request, MAX_JSON_BYTES)
+        if not raw:
+            if allow_empty:
+                return {}
+            raise HTTPException(status_code=400, detail="بدنهٔ درخواست خالی است.")
+        try:
+            payload = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(status_code=400, detail="بدنهٔ JSON نامعتبر.") from None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="بدنهٔ JSON باید یک شیء باشد.")
+        return payload
+
+    def _text_field(
+        payload: dict[str, Any],
+        key: str,
+        *,
+        label: str,
+        max_length: int,
+        required: bool = True,
+        default: str = "",
+    ) -> str:
+        """خواندن فیلد متنی و اعتبارسنجی نوع و طول؛ خطا همیشه کد ۴۰۰ دارد."""
+        value = payload.get(key, default)
+        if value is None:
+            value = default
+        if not isinstance(value, str):
+            raise HTTPException(status_code=400, detail=f"{label} باید متن باشد.")
+        cleaned = value.strip()
+        if required and not cleaned:
+            raise HTTPException(status_code=400, detail=f"{label} خالی است.")
+        if len(cleaned) > max_length:
+            raise HTTPException(
+                status_code=400, detail=f"{label} نباید بیش از {max_length} کاراکتر باشد."
+            )
+        return cleaned
+
+    # ---------------------------------------------------------------- صفحهٔ اصلی و سلامت
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
         html_path = WEB_DIR / "index.html"
@@ -146,14 +281,32 @@ def create_app(settings: Settings, memory: MemoryManager):
             return "<h1>web/index.html پیدا نشد</h1>"
         return html_path.read_text(encoding="utf-8")
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon() -> FileResponse:
+        """پاسخ به درخواست خودکار مرورگرها برای favicon.ico."""
+        return FileResponse(WEB_DIR / "favicon.svg", media_type="image/svg+xml")
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, Any]:
+        """بررسی زنده‌بودن سرویس برای مانیتورینگ/اورکستریشن (بدون نیاز به توکن)."""
+        return {
+            "status": "ok",
+            "version": __version__,
+            "uptime_seconds": round(time.time() - app.state.started_at, 1),
+        }
+
     # ---------------------------------------------------------------- وضعیت
     @app.get("/api/status", dependencies=[Depends(check_token)])
-    async def status() -> dict:
+    async def status() -> dict[str, Any]:
         host = settings.ollama_host
         cached_at, cached_ok = app.state.ollama_cache
         if time.time() - cached_at > OLLAMA_PROBE_CACHE_SECONDS:
-            cached_ok = await _probe_ollama(host)
-            app.state.ollama_cache = (time.time(), cached_ok)
+            # قفل از هجوم هم‌زمان چند درخواست به اولاما جلوگیری می‌کند
+            async with app.state.ollama_probe_lock:
+                cached_at, cached_ok = app.state.ollama_cache
+                if time.time() - cached_at > OLLAMA_PROBE_CACHE_SECONDS:
+                    cached_ok = await _probe_ollama(host)
+                    app.state.ollama_cache = (time.time(), cached_ok)
         persona = get_persona(memory.get_or_create_session(WEB_CHAT_ID).persona_id)
         stats = memory.get_stats(WEB_CHAT_ID)
         return {
@@ -169,16 +322,16 @@ def create_app(settings: Settings, memory: MemoryManager):
 
     # ---------------------------------------------------------------- شخصیت‌ها
     @app.get("/api/personas", dependencies=[Depends(check_token)])
-    def personas() -> list[dict]:
+    def personas() -> list[dict[str, str]]:
         return [
             {"id": p.id, "name": p.name, "icon": p.icon, "description": p.description}
             for p in list_personas()
         ]
 
     @app.post("/api/persona", dependencies=[Depends(check_token)])
-    async def set_persona(request: Request) -> dict:
-        payload = await request.json()
-        persona_id = str(payload.get("persona_id") or "")
+    async def set_persona(request: Request) -> dict[str, str]:
+        payload = await _json_object(request)
+        persona_id = _text_field(payload, "persona_id", label="شخصیت", max_length=64)
         if persona_id not in PERSONAS:
             raise HTTPException(status_code=400, detail="شخصیت ناشناخته است.")
         memory.set_persona(WEB_CHAT_ID, persona_id)
@@ -187,29 +340,26 @@ def create_app(settings: Settings, memory: MemoryManager):
 
     # ---------------------------------------------------------------- تاریخچه و نشست
     @app.get("/api/history", dependencies=[Depends(check_token)])
-    def history() -> list[dict]:
-        session = memory.get_or_create_session(WEB_CHAT_ID)
+    def history() -> list[dict[str, str]]:
         return [
             {"role": m.role, "content": m.content, "timestamp": m.timestamp}
-            for m in session.messages
+            for m in memory.get_history(WEB_CHAT_ID)
         ]
 
     @app.get("/api/sessions", dependencies=[Depends(check_token)])
-    def sessions() -> list[dict]:
+    def sessions() -> list[dict[str, Any]]:
         return memory.list_sessions()
 
     @app.post("/api/clear", dependencies=[Depends(check_token)])
-    def clear() -> dict:
+    def clear() -> dict[str, Any]:
         memory.clear(WEB_CHAT_ID)
         return {"ok": True, "facts_kept": memory.get_facts(WEB_CHAT_ID)}
 
     # ---------------------------------------------------------------- حافظهٔ ماندگار
     @app.post("/api/facts", dependencies=[Depends(check_token)])
-    async def add_fact(request: Request) -> dict:
-        payload = await request.json()
-        fact = str(payload.get("fact") or "").strip()
-        if not fact:
-            raise HTTPException(status_code=400, detail="واقعیت خالی است.")
+    async def add_fact(request: Request) -> dict[str, Any]:
+        payload = await _json_object(request)
+        fact = _text_field(payload, "fact", label="واقعیت", max_length=MAX_FACT_CHARS)
         status = memory.add_fact(WEB_CHAT_ID, fact)
         if status == "full":
             raise HTTPException(
@@ -219,7 +369,9 @@ def create_app(settings: Settings, memory: MemoryManager):
         return {"status": status, "facts": memory.get_facts(WEB_CHAT_ID)}
 
     @app.delete("/api/facts/{key}", dependencies=[Depends(check_token)])
-    def delete_fact(key: str) -> dict:
+    def delete_fact(key: str) -> dict[str, Any]:
+        if len(key) > 500:
+            raise HTTPException(status_code=400, detail="کلید واقعیت بیش از حد طولانی است.")
         removed = memory.forget_fact(WEB_CHAT_ID, key)
         if removed is None:
             raise HTTPException(status_code=404, detail="در حافظه پیدا نشد.")
@@ -227,7 +379,7 @@ def create_app(settings: Settings, memory: MemoryManager):
 
     # ---------------------------------------------------------------- حالت مزاج
     @app.get("/api/moods", dependencies=[Depends(check_token)])
-    def moods() -> dict:
+    def moods() -> dict[str, Any]:
         current = get_mood(memory.get_mood(WEB_CHAT_ID))
         return {
             "current": {"id": current.id, "name": current.name, "icon": current.icon},
@@ -238,9 +390,9 @@ def create_app(settings: Settings, memory: MemoryManager):
         }
 
     @app.post("/api/mood", dependencies=[Depends(check_token)])
-    async def set_mood(request: Request) -> dict:
-        payload = await request.json()
-        mood_id = str(payload.get("mood_id") or "")
+    async def set_mood(request: Request) -> dict[str, str]:
+        payload = await _json_object(request)
+        mood_id = _text_field(payload, "mood_id", label="مزاج", max_length=64)
         if mood_id == "random":
             current = get_mood(memory.get_mood(WEB_CHAT_ID))
             resolved = random_mood(exclude=None if current.id == "none" else current.id)
@@ -253,7 +405,7 @@ def create_app(settings: Settings, memory: MemoryManager):
 
     # ---------------------------------------------------------------- مسابقهٔ دانش
     @app.get("/api/quiz", dependencies=[Depends(check_token)])
-    def quiz_info() -> dict:
+    def quiz_info() -> dict[str, Any]:
         """جدول امتیاز و بانک پرسش برای نمایش در داشبورد."""
         quiz = quiz_engine()
         return {
@@ -270,47 +422,64 @@ def create_app(settings: Settings, memory: MemoryManager):
         }
 
     @app.post("/api/quiz/reset", dependencies=[Depends(check_token)])
-    def quiz_reset() -> dict:
+    def quiz_reset() -> dict[str, int]:
         """پاک‌کردن امتیازهای همین چت وب از جدول."""
         removed = quiz_engine().reset_scores(WEB_CHAT_ID)
         return {"removed": removed}
 
     # ---------------------------------------------------------------- پایگاه دانش (RAG)
     @app.get("/api/knowledge", dependencies=[Depends(check_token)])
-    def knowledge_list() -> dict:
+    def knowledge_list() -> dict[str, Any]:
         kb = knowledge.get(WEB_CHAT_ID)
-        return {"chunks": len(kb), "sources": kb.sources}
+        return {"chunks": len(kb), "max_chunks": kb.max_chunks, "sources": kb.sources}
 
     @app.post("/api/knowledge", dependencies=[Depends(check_token)])
-    async def knowledge_add(request: Request) -> dict:
-        payload = await request.json()
-        text = str(payload.get("text") or "").strip()
-        source = str(payload.get("source") or "").strip() or "web-input"
-        if not text:
-            raise HTTPException(status_code=400, detail="متن خالی است.")
+    async def knowledge_add(request: Request) -> dict[str, Any]:
+        payload = await _json_object(request)
+        text = _text_field(payload, "text", label="متن", max_length=MAX_KNOWLEDGE_TEXT_CHARS)
+        source = (
+            _text_field(
+                payload,
+                "source",
+                label="نام سند",
+                max_length=MAX_SOURCE_CHARS,
+                required=False,
+                default="",
+            )
+            or "web-input"
+        )
         kb = knowledge.get(WEB_CHAT_ID)
         added = kb.add_text(text, source)
         return {"added": added, "chunks": len(kb), "sources": kb.sources}
 
     @app.delete("/api/knowledge", dependencies=[Depends(check_token)])
-    async def knowledge_clear(request: Request) -> dict:
-        payload = {}
-        try:
-            payload = await request.json()
-        except Exception:
-            payload = {}
+    async def knowledge_clear(request: Request) -> dict[str, Any]:
+        payload = await _json_object(request, allow_empty=True)
         source = payload.get("source")
+        if source is not None and not isinstance(source, str):
+            raise HTTPException(status_code=400, detail="نام سند باید متن باشد.")
+        source = source.strip() if isinstance(source, str) else ""
         kb = knowledge.get(WEB_CHAT_ID)
-        removed = kb.clear(source if isinstance(source, str) and source else None)
+        removed = kb.clear(source or None)
         return {"removed": removed, "chunks": len(kb)}
 
     @app.post("/api/knowledge/search", dependencies=[Depends(check_token)])
-    async def knowledge_search(request: Request) -> dict:
-        payload = await request.json()
-        query = str(payload.get("query") or "").strip()
-        k = int(payload.get("k") or settings.rag_top_k)
-        if not query:
-            raise HTTPException(status_code=400, detail="پرسش خالی است.")
+    async def knowledge_search(request: Request) -> dict[str, Any]:
+        payload = await _json_object(request)
+        query = _text_field(payload, "query", label="پرسش", max_length=MAX_QUERY_CHARS)
+        raw_k = payload.get("k")
+        if raw_k in (None, ""):
+            k = settings.rag_top_k
+        else:
+            try:
+                k = int(raw_k)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="مقدار k باید عدد باشد.") from None
+            if not MIN_SEARCH_K <= k <= MAX_SEARCH_K:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"مقدار k باید بین {MIN_SEARCH_K} و {MAX_SEARCH_K} باشد.",
+                )
         kb = knowledge.get(WEB_CHAT_ID)
         hits = kb.search(query, k=k)
         return {
@@ -320,8 +489,8 @@ def create_app(settings: Settings, memory: MemoryManager):
     # ---------------------------------------------------------------- صدا (TTS/STT)
     @app.post("/api/tts", dependencies=[Depends(check_token)])
     async def tts(request: Request) -> Response:
-        payload = await request.json()
-        text = str(payload.get("text") or "").strip()
+        payload = await _json_object(request)
+        text = _text_field(payload, "text", label="متن", max_length=MAX_TTS_CHARS)
         try:
             audio_bytes = await synthesize_speech(
                 text=text,
@@ -335,9 +504,9 @@ def create_app(settings: Settings, memory: MemoryManager):
         return Response(content=audio_bytes, media_type="audio/ogg")
 
     @app.post("/api/stt", dependencies=[Depends(check_token)])
-    async def stt(request: Request) -> dict:
-        # بدنهٔ خام = خود فایل صوتی؛ نام فایل با کوئری filename می‌آید
-        audio_bytes = await request.body()
+    async def stt(request: Request) -> dict[str, str]:
+        # بدنهٔ خام = خود فایل صوتی
+        audio_bytes = await _read_body(request, MAX_STT_BYTES)
         if not audio_bytes:
             raise HTTPException(status_code=400, detail="بدنهٔ صوتی خالی است.")
         try:
@@ -352,7 +521,7 @@ def create_app(settings: Settings, memory: MemoryManager):
             raise HTTPException(status_code=502, detail="تبدیل گفتار ناموفق بود.") from exc
         return {"text": text}
 
-    # ---------------------------------------------------------------- خروجیMarkdown
+    # ---------------------------------------------------------------- خروجی Markdown
     @app.get("/api/export", dependencies=[Depends(check_token)])
     def export() -> Response:
         session = memory.get_or_create_session(WEB_CHAT_ID)
@@ -362,7 +531,7 @@ def create_app(settings: Settings, memory: MemoryManager):
             lines.extend(f"- {fact}" for fact in session.facts)
             lines.append("")
         lines.append("## گفتگو")
-        for m in session.messages:
+        for m in memory.get_history(WEB_CHAT_ID):
             who = "کاربر" if m.role == "user" else "ربات"
             lines.append(f"### {who}")
             lines.append(m.content)
@@ -380,21 +549,13 @@ def create_app(settings: Settings, memory: MemoryManager):
 
     @app.post("/api/chat", dependencies=[Depends(check_token)])
     async def chat(request: Request) -> StreamingResponse:
-        try:
-            payload = await request.json()
-        except Exception:
-            raise HTTPException(status_code=400, detail="بدنهٔ JSON نامعتبر.") from None
-        message = str(payload.get("message") or "").strip()
-        if not message:
-            raise HTTPException(status_code=400, detail="پیام خالی است.")
-        if len(message) > 8000:
-            raise HTTPException(status_code=400, detail="پیام بیش از ۸۰۰۰ کاراکتر است.")
+        payload = await _json_object(request)
+        message = _text_field(payload, "message", label="پیام", max_length=8000)
 
         memory.add_user_message(WEB_CHAT_ID, message)
         messages = memory.get_messages_for_llm(WEB_CHAT_ID)
         # RAG: جست‌وجوی خودکار در پایگاه دانش و الصاق زمینه به پرامپت
         # (بدون آلوده‌کردن تاریخچهٔ ماندگار پیام‌ها)
-        rag_context = ""
         if settings.rag_enabled:
             kb = knowledge.get(WEB_CHAT_ID)
             if len(kb) > 0:
@@ -457,7 +618,13 @@ def create_app(settings: Settings, memory: MemoryManager):
                     # پاسخ نیمه‌کاره را نگه دار و خطا را جدا اعلام کن
                     memory.add_assistant_message(WEB_CHAT_ID, "".join(received))
                     log.warning("خطای جریان وب پس از %d تکه: %s", len(received), exc)
-                    yield _sse({"type": "error", "text": str(exc)})
+                    # متن خطای LLM فارسی و آمادهٔ نمایش است؛ خطای ناشناخته جزئیاتش افشا نمی‌شود
+                    detail = (
+                        str(exc)
+                        if isinstance(exc, LLMError)
+                        else "خطا در ادامهٔ پاسخ؛ دوباره تلاش کنید."
+                    )
+                    yield _sse({"type": "error", "text": detail})
                     return
                 # هیچ تکه‌ای نرسیده: مدل در دسترس نیست → حالت دمو
                 log.info("مدل در دسترس نیست (%s)؛ پاسخ در حالت دمو ساخته می‌شود.", exc)

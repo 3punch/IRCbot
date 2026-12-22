@@ -19,9 +19,12 @@ bash است تا:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import random
+import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -990,6 +993,7 @@ class QuizEngine:
 
     def _save(self) -> None:
         """ذخیرهٔ اتمیک امتیازها؛ خطای دیسک بازی را متوقف نمی‌کند."""
+        temp_name: str | None = None
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True)
             payload = {
@@ -1001,9 +1005,25 @@ class QuizEngine:
                     for chat_id, players in self._players.items()
                 },
             }
-            temp_file = self.file_path.with_suffix(".tmp")
-            with open(temp_file, "w", encoding="utf-8") as file:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.state_dir,
+                prefix=".quiz_scores-",
+                suffix=".tmp",
+                delete=False,
+            ) as file:
+                temp_name = file.name
                 json.dump(payload, file, ensure_ascii=False, indent=2)
-            temp_file.replace(self.file_path)
+                file.flush()
+                os.fsync(file.fileno())
+            with contextlib.suppress(OSError):
+                os.chmod(temp_name, 0o600)
+            Path(temp_name).replace(self.file_path)
+            temp_name = None
         except Exception as exc:  # noqa: BLE001 - نبود دیسک نباید وسط مسابقه بشکند
             log.warning("ذخیرهٔ جدول امتیاز مسابقه ناموفق بود: %s", exc)
+        finally:
+            if temp_name is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp_name)

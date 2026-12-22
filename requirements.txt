@@ -1,12 +1,13 @@
 # ==============================================================================
-# Telegram Local LLM Bot — Dependencies
+# Telegram Local LLM Bot — Runtime Dependencies
+# ابزارهای توسعه (pytest، ruff) در pyproject.toml بخش [dev] هستند:
+#     pip install -e ".[dev]"
 # ==============================================================================
 
 # Telegram Bot Framework (modern async)
 python-telegram-bot==21.4
 
-# HTTP & API clients
-requests==2.32.3
+# HTTP client برای Ollama و کاوش سلامت
 httpx==0.28.1
 
 # Local audio (STT: faster-whisper, TTS: Piper) — no external API
@@ -20,8 +21,3 @@ uvicorn==0.55.0
 # Configuration & Data Validation
 pydantic==2.14.4
 pydantic-settings==2.4.0
-python-dotenv==1.0.1
-
-# Testing & Quality Assurance (Dev)
-pytest==9.2.0
-pytest-asyncio==1.5.0

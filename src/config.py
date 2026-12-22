@@ -112,7 +112,7 @@ class Settings(BaseSettings):
     # تنظیمات کلاینت IRC
     irc_enabled: bool = Field(default=False, alias="IRC_ENABLED")
     irc_server: str = Field(default="irc.libera.chat", alias="IRC_SERVER")
-    irc_port: int = Field(default=6667, alias="IRC_PORT")
+    irc_port: int = Field(default=6667, ge=1, le=65535, alias="IRC_PORT")
     irc_channel: str = Field(default="#ai-chat", alias="IRC_CHANNEL")
     irc_nickname: str = Field(default="IRCAIBot", alias="IRC_NICKNAME")
     # استفاده از TLS برای اتصال IRC (برای Libera.Chat معمولاً پورت 6697)
@@ -137,6 +137,8 @@ class Settings(BaseSettings):
     rag_enabled: bool = Field(default=True, alias="RAG_ENABLED")
     rag_chunk_size: int = Field(default=1200, ge=200, le=8000, alias="RAG_CHUNK_SIZE")
     rag_top_k: int = Field(default=3, ge=1, le=10, alias="RAG_TOP_K")
+    # سقف تعداد قطعه‌های هر پایگاه دانش؛ جلوی رشد بی‌حد حافظه را می‌گیرد
+    rag_max_chunks: int = Field(default=2000, ge=50, le=20000, alias="RAG_MAX_CHUNKS")
 
     # [مسابقهٔ دانش] زمان هر پرسش به ثانیه و تعداد پرسش‌های پیش‌فرض هر مسابقه
     quiz_round_seconds: int = Field(default=30, ge=10, le=180, alias="QUIZ_ROUND_SECONDS")
@@ -147,11 +149,24 @@ class Settings(BaseSettings):
     stt_model: str = Field(default="small", alias="STT_MODEL")
     # صدای Piper برای متن→گفتار؛ پیش‌فرض: صدای فارسی fa_IR-amir-medium
     tts_voice: str = Field(default="fa_IR-amir-medium", alias="TTS_VOICE")
+    # پوشهٔ کش مدل‌های صوتی محلی (Whisper و Piper)
+    audio_cache_dir: str = Field(default="~/.cache/ircbot", alias="AUDIO_CACHE_DIR")
 
     @field_validator("ollama_host")
     @classmethod
     def strip_slash(cls, v: str) -> str:
         return v.rstrip("/")
+
+    @field_validator("log_level")
+    @classmethod
+    def normalize_log_level(cls, v: str) -> str:
+        return (v or "INFO").strip().upper()
+
+    @field_validator("audio_cache_dir")
+    @classmethod
+    def normalize_cache_dir(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        return cleaned or "~/.cache/ircbot"
 
 
 def get_settings() -> Settings:

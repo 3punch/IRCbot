@@ -155,3 +155,22 @@ def test_cache_dir_honors_env(tmp_path, monkeypatch):
 
     assert path == custom
     assert path.is_dir()
+
+
+@pytest.mark.asyncio
+async def test_synthesize_rejects_oversize_text():
+    with pytest.raises(AudioError, match="کاراکتر"):
+        await synthesize_speech(text="ا" * (audio_module.MAX_TTS_CHARS + 1))
+
+
+def test_configure_cache_dir_overrides_env(tmp_path, monkeypatch):
+    env_dir = tmp_path / "env-cache"
+    conf_dir = tmp_path / "conf-cache"
+    monkeypatch.setenv("AUDIO_CACHE_DIR", str(env_dir))
+    try:
+        configured = audio_module.configure_cache_dir(conf_dir)
+        assert configured == conf_dir
+        assert audio_module._cache_dir() == conf_dir
+    finally:
+        audio_module.configure_cache_dir(None)
+    assert audio_module._cache_dir() == env_dir

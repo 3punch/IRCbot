@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+import threading
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -120,10 +121,13 @@ class Chunk:
 class KnowledgeBase:
     """مخزن اسنادِ یک چت با جست‌وجوی TF-IDF کسینوسی."""
 
-    def __init__(self, chunk_size: int = 1200):
+    def __init__(self, chunk_size: int = 1200, max_chunks: int = 2000):
         self.chunk_size = max(200, chunk_size)
+        self.max_chunks = max(1, max_chunks)
         self._chunks: list[Chunk] = []
         self._dirty = True  # نیاز به بازسازی ایندکس TF-IDF
+        self._idf: dict[str, float] = {}
+        self._lock = threading.RLock()
 
     # ------------------------------------------------------------ ایندکس‌گذاری
     def add_text(self, text: str, source: str = "document") -> int:
@@ -132,12 +136,29 @@ class KnowledgeBase:
         if not text:
             return 0
         pieces = self._chunk_text(text)
-        start = len(self._chunks)
-        for offset, piece in enumerate(pieces):
-            self._chunks.append(Chunk(text=piece, source=source, index=start + offset))
-        self._dirty = True
-        log.info("«%s» با %d قطعه ایندکس شد (مجموع: %d).", source, len(pieces), len(self._chunks))
-        return len(pieces)
+        with self._lock:
+            remaining = self.max_chunks - len(self._chunks)
+            if remaining <= 0:
+                log.warning(
+                    "سقف %d قطعهٔ پایگاه دانش پر است؛ «%s» ایندکس نشد.", self.max_chunks, source
+                )
+                return 0
+            if len(pieces) > remaining:
+                log.warning(
+                    "«%s» به %d قطعه کاهش یافت تا سقف %d قطعه‌ای پایگاه دانش رعایت شود.",
+                    source,
+                    remaining,
+                    self.max_chunks,
+                )
+                pieces = pieces[:remaining]
+            start = len(self._chunks)
+            for offset, piece in enumerate(pieces):
+                self._chunks.append(Chunk(text=piece, source=source, index=start + offset))
+            self._dirty = True
+            log.info(
+                "«%s» با %d قطعه ایندکس شد (مجموع: %d).", source, len(pieces), len(self._chunks)
+            )
+            return len(pieces)
 
     def _chunk_text(self, text: str) -> list[str]:
         """شکستن متن به قطعه‌های حداکثر chunk_size کاراکتری روی مرز بند/جمله."""
@@ -166,32 +187,37 @@ class KnowledgeBase:
 
     def clear(self, source: str | None = None) -> int:
         """پاک‌کردن همه یا یک منبع؛ تعداد قطعه‌های حذف‌شده."""
-        if source is None:
-            removed = len(self._chunks)
-            self._chunks.clear()
-        else:
-            before = len(self._chunks)
-            self._chunks = [c for c in self._chunks if c.source != source]
-            removed = before - len(self._chunks)
-        self._dirty = True
-        return removed
+        with self._lock:
+            if source is None:
+                removed = len(self._chunks)
+                self._chunks.clear()
+                self._idf.clear()
+            else:
+                before = len(self._chunks)
+                self._chunks = [c for c in self._chunks if c.source != source]
+                removed = before - len(self._chunks)
+            self._dirty = True
+            return removed
 
     @property
     def sources(self) -> list[str]:
         """فهرست یکتای منابع ایندکس‌شده."""
-        seen: dict[str, int] = {}
-        for c in self._chunks:
-            seen[c.source] = seen.get(c.source, 0) + 1
-        return [f"{src} ({n} قطعه)" for src, n in seen.items()]
+        with self._lock:
+            seen: dict[str, int] = {}
+            for c in self._chunks:
+                seen[c.source] = seen.get(c.source, 0) + 1
+            return [f"{src} ({n} قطعه)" for src, n in seen.items()]
 
     def __len__(self) -> int:
-        return len(self._chunks)
+        with self._lock:
+            return len(self._chunks)
 
     # ------------------------------------------------------------ جست‌وجو
     def _build_index(self) -> None:
         """ساخت بردارهای TF-IDF و هنجارها برای همهٔ قطعه‌ها."""
         n = len(self._chunks)
         if n == 0:
+            self._idf = {}
             self._dirty = False
             return
         # فرکانس سند هر توکن (چند قطعه آن را دارند) برای IDF
@@ -203,7 +229,8 @@ class KnowledgeBase:
             doc_freq.update(counts.keys())
         # IDF نرم‌شده
         idf = {tok: math.log((1 + n) / (1 + df)) + 1 for tok, df in doc_freq.items()}
-        for chunk, counts in zip(self._chunks, token_counts):
+        self._idf = idf
+        for chunk, counts in zip(self._chunks, token_counts, strict=True):
             vector: dict[str, float] = {}
             for tok, tf in counts.items():
                 # مقیاس‌گذاری زیرخطی TF + وزن IDF
@@ -214,24 +241,30 @@ class KnowledgeBase:
 
     def search(self, query: str, k: int = 3, min_score: float = 0.01) -> list[tuple[Chunk, float]]:
         """بازیابیِ k قطعهٔ برتر بر اساس شباهت کسینوسی با پرسش."""
-        if not self._chunks or not query.strip():
+        if not query.strip():
             return []
-        if self._dirty:
-            self._build_index()
-        q_counts = Counter(tokenize(query))
-        q_vector = {tok: 1 + math.log(tf) for tok, tf in q_counts.items()}
-        q_norm = math.sqrt(sum(w * w for w in q_vector.values())) or 1.0
+        with self._lock:
+            if not self._chunks:
+                return []
+            if self._dirty:
+                self._build_index()
+            q_counts = Counter(tokenize(query))
+            # پرسش هم با همان وزن IDF سند وزن‌دهی می‌شود تا شباهت کسینوسی متقارن و درست باشد
+            q_vector = {
+                tok: (1 + math.log(tf)) * self._idf.get(tok, 1.0) for tok, tf in q_counts.items()
+            }
+            q_norm = math.sqrt(sum(w * w for w in q_vector.values())) or 1.0
 
-        scored: list[tuple[Chunk, float]] = []
-        for chunk in self._chunks:
-            dot = sum(w * chunk._vector.get(tok, 0.0) for tok, w in q_vector.items())
-            if dot <= 0:
-                continue
-            score = dot / (q_norm * chunk._norm)
-            if score >= min_score:
-                scored.append((chunk, score))
-        scored.sort(key=lambda item: item[1], reverse=True)
-        return scored[:k]
+            scored: list[tuple[Chunk, float]] = []
+            for chunk in self._chunks:
+                dot = sum(w * chunk._vector.get(tok, 0.0) for tok, w in q_vector.items())
+                if dot <= 0:
+                    continue
+                score = dot / (q_norm * chunk._norm)
+                if score >= min_score:
+                    scored.append((chunk, score))
+            scored.sort(key=lambda item: item[1], reverse=True)
+            return scored[:k]
 
     def format_context(self, query: str, k: int = 3) -> str:
         """ساخت بلوک زمینهٔ آمادهٔ الصاق به پرامپت از نتایج جست‌وجو."""
@@ -247,17 +280,25 @@ class KnowledgeBase:
 class KnowledgeStore:
     """نگاشت chat_id → KnowledgeBase برای جداکردن دانش هر گفتگو."""
 
-    def __init__(self, chunk_size: int = 1200):
+    def __init__(self, chunk_size: int = 1200, max_chunks: int = 2000):
         self.chunk_size = chunk_size
+        self.max_chunks = max_chunks
         self._kbs: dict[int, KnowledgeBase] = {}
+        self._lock = threading.RLock()
 
     def get(self, chat_id: int) -> KnowledgeBase:
-        if chat_id not in self._kbs:
-            self._kbs[chat_id] = KnowledgeBase(chunk_size=self.chunk_size)
-        return self._kbs[chat_id]
+        with self._lock:
+            if chat_id not in self._kbs:
+                self._kbs[chat_id] = KnowledgeBase(
+                    chunk_size=self.chunk_size, max_chunks=self.max_chunks
+                )
+            return self._kbs[chat_id]
 
     def clear(self, chat_id: int) -> None:
-        self._kbs.pop(chat_id, None)
+        with self._lock:
+            self._kbs.pop(chat_id, None)
 
     def known_chats(self) -> list[int]:
-        return [cid for cid, kb in self._kbs.items() if len(kb) > 0]
+        with self._lock:
+            items = list(self._kbs.items())
+        return [cid for cid, kb in items if len(kb) > 0]

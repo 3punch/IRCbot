@@ -11,7 +11,7 @@ import io
 import logging
 import random
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -453,8 +453,8 @@ class TelegramLLMBot:
         if sent_at is None:
             return False
         if sent_at.tzinfo is None:
-            sent_at = sent_at.replace(tzinfo=timezone.utc)
-        age = (datetime.now(timezone.utc) - sent_at).total_seconds()
+            sent_at = sent_at.replace(tzinfo=UTC)
+        age = (datetime.now(UTC) - sent_at).total_seconds()
         if age > self.settings.max_update_age_seconds:
             log.info(
                 "پیام کهنه رد شد (سن %.0f ثانیه؛ سقف %d ثانیه).",
@@ -1912,7 +1912,7 @@ class TelegramLLMBot:
                 pass
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=4.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
 
     async def _stream_reply(
@@ -2033,17 +2033,17 @@ class TelegramLLMBot:
                             delta = await stream_iter.__anext__()
                     except StopAsyncIteration:
                         break
-                    except asyncio.TimeoutError:
+                    except TimeoutError as exc:
                         if not first_delta_seen:
                             raise OllamaTimeoutError(
                                 f"مدل به مدت {int(first_token_timeout)} ثانیه پس از درخواست "
                                 "هیچ تکه‌ای از پاسخ تحویل نداد؛ احتمالاً بارگذاری مدل تمام نشد "
                                 "یا مدل پاسخ نمی‌دهد."
-                            )
+                            ) from exc
                         raise OllamaTimeoutError(
                             f"مدل به مدت {int(stall_timeout)} ثانیه هیچ تکه‌ای از پاسخ تحویل"
                             " نداد؛ جریان پاسخ متوقف شد."
-                        )
+                        ) from exc
                     if not first_delta_seen:
                         log.info(
                             "نخستین تکهٔ پاسخ از مدل رسید: chat=%s پس از %.1f ثانیه",
@@ -2141,9 +2141,9 @@ class TelegramLLMBot:
 
         except Exception as exc:
             log.exception("خطای پیش‌بینی‌نشده در پردازش پیام: %s", exc)
+            # جزئیات خطای داخلی فقط در لاگ ثبت می‌شود و به کاربر نمایش داده نمی‌شود
             err_msg = (
-                "❌ **متأسفانه در پردازش پاسخ خطایی رخ داد.**\n\n"
-                f"جزئیات: `{str(exc)}`\n"
+                "❌ **متأسفانه در پردازش پاسخ خطای داخلی رخ داد.**\n\n"
                 "لطفاً مجدداً تلاش کنید یا با دستور `/new` یک گفتگوی تازه آغاز نمایید."
             )
             await fail(err_msg)

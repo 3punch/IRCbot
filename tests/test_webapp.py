@@ -363,3 +363,105 @@ def test_quiz_api_reset_clears_scores(sample_settings, memory_manager):
     assert res.status_code == 200
     assert res.json()["removed"] == 1
     assert client.get("/api/quiz").json()["leaderboard"] == []
+
+
+# ============================================================ امنیت، اعتبارسنجی و سلامت
+def test_health_endpoint_needs_no_token(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager, web_token="secret")
+    res = client.get("/healthz")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ok"
+    assert "version" in body
+
+
+def test_security_headers_and_no_store(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    res = client.get("/")
+    assert res.status_code == 200
+    assert res.headers["x-content-type-options"] == "nosniff"
+    assert res.headers["x-frame-options"] == "DENY"
+    assert "script-src 'self'" in res.headers["content-security-policy"]
+    api = client.get("/api/personas")
+    assert api.headers["cache-control"] == "no-store"
+
+
+def test_dashboard_assets_are_served_separately(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    html = client.get("/").text
+    assert "/static/app.js" in html
+    assert "/static/styles.css" in html
+    # هیچ هندلر inline در HTML نباید باشد تا CSP سخت‌گیرانه کار کند
+    assert "onclick=" not in html
+    js = client.get("/static/app.js")
+    css = client.get("/static/styles.css")
+    assert js.status_code == 200 and "sendMessage" in js.text
+    assert css.status_code == 200 and ".sidebar-open" in css.text
+    assert client.get("/static/favicon.svg").status_code == 200
+    assert client.get("/favicon.ico").status_code == 200
+
+
+def test_token_is_not_accepted_from_query_string(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager, web_token="secret")
+    assert client.get("/api/status?token=secret").status_code == 401
+    assert client.get("/api/status", headers={"X-Web-Token": "secret"}).status_code == 200
+
+
+def test_invalid_json_bodies_return_400(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+    bad = client.post("/api/persona", content=b"{bad", headers={"Content-Type": "application/json"})
+    assert bad.status_code == 400
+    not_object = client.post("/api/facts", json=["not", "an", "object"])
+    assert not_object.status_code == 400
+
+
+def test_tts_rejects_empty_and_oversize_text(sample_settings, memory_manager):
+    from src.webapp import MAX_TTS_CHARS
+
+    client = _client(sample_settings, memory_manager)
+    assert client.post("/api/tts", json={"text": ""}).status_code == 400
+    oversize = client.post("/api/tts", json={"text": "ا" * (MAX_TTS_CHARS + 1)})
+    assert oversize.status_code == 400
+
+
+def test_request_size_limits_return_413(sample_settings, memory_manager, monkeypatch):
+    import src.webapp as webapp_module
+
+    monkeypatch.setattr(webapp_module, "MAX_STT_BYTES", 8)
+    client = _client(sample_settings, memory_manager)
+    assert client.post("/api/stt", content=b"x" * 9).status_code == 413
+    huge = client.post(
+        "/api/stt",
+        content=b"x",
+        headers={"Content-Length": str(webapp_module.MAX_REQUEST_BYTES + 1)},
+    )
+    assert huge.status_code == 413
+
+
+def test_field_validation_limits(sample_settings, memory_manager):
+    from src.webapp import MAX_FACT_CHARS, MAX_KNOWLEDGE_TEXT_CHARS
+
+    client = _client(sample_settings, memory_manager)
+    assert client.post("/api/facts", json={"fact": "x" * (MAX_FACT_CHARS + 1)}).status_code == 400
+    assert client.post("/api/facts", json={"fact": 123}).status_code == 400
+    assert client.post("/api/knowledge/search", json={"query": "x", "k": 0}).status_code == 400
+    assert client.post("/api/knowledge/search", json={"query": "x", "k": "abc"}).status_code == 400
+    big_text = "م" * (MAX_KNOWLEDGE_TEXT_CHARS + 1)
+    assert client.post("/api/knowledge", json={"text": big_text}).status_code == 400
+
+
+def test_stream_error_hides_internal_exception_details(sample_settings, memory_manager):
+    client = _client(sample_settings, memory_manager)
+
+    async def broken_stream(**kwargs):
+        yield "بخش اول "
+        raise RuntimeError("secret-internal-path /etc/passwd")
+
+    with patch("src.webapp.stream_generate", broken_stream):
+        response = client.post("/api/chat", json={"message": "سلام"})
+
+    events = _sse_events(response.text)
+    error_events = [e for e in events if e["type"] == "error"]
+    assert error_events
+    assert "secret-internal-path" not in error_events[0]["text"]
+    assert "دوباره تلاش" in error_events[0]["text"]

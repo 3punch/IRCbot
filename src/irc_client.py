@@ -289,7 +289,7 @@ class IRCClient:
                         )
                     try:
                         data = await asyncio.wait_for(self.reader.read(2048), timeout=remaining)
-                    except asyncio.TimeoutError as exc:
+                    except TimeoutError as exc:
                         raise ConnectionError(
                             f"سرور IRC در {self.REGISTER_TIMEOUT:.0f} ثانیه ثبت‌نام را تأیید نکرد."
                         ) from exc
@@ -515,9 +515,11 @@ class IRCClient:
             self.memory.add_assistant_message(chat_id, answer)
             await self.send_privmsg(reply_target, f"{sender}: {answer}")
         except Exception as exc:
+            # جزئیات فقط در لاگ می‌ماند و در کانال عمومی افشا نمی‌شود
+            log.exception("خطا در پاسخ IRC برای %s: %s", sender, exc)
             # پرسش بی‌پاسخ در حافظه نماند تا گفتگوی بعدی آلوده نشود
             self.memory.pop_last_user_message(chat_id)
-            await self.send_privmsg(reply_target, f"{sender}: خطا در مدل - {exc}")
+            await self.send_privmsg(reply_target, f"{sender}: خطا در مدل - لطفاً دوباره تلاش کنید.")
 
     async def close(self) -> None:
         """توقف کامل کلاینت و حلقهٔ اتصال مجدد، و بستن اتصال جاری."""

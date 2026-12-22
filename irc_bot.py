@@ -7,6 +7,7 @@
 import asyncio
 import signal
 
+from src.audio import configure_cache_dir
 from src.config import get_settings
 from src.irc_client import IRCClient
 from src.logging_config import setup_logging
@@ -29,6 +30,7 @@ def _install_signal_handlers(loop: asyncio.AbstractEventLoop, client: IRCClient)
 async def main_async() -> None:
     settings = get_settings()
     logger = setup_logging(settings.log_level)
+    configure_cache_dir(settings.audio_cache_dir)
 
     if not settings.irc_enabled:
         logger.warning(

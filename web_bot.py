@@ -13,6 +13,7 @@ import argparse
 
 import uvicorn
 
+from src.audio import configure_cache_dir
 from src.config import get_settings
 from src.logging_config import setup_logging
 from src.memory import MemoryManager
@@ -27,6 +28,7 @@ def main() -> None:
 
     settings = get_settings()
     logger = setup_logging(settings.log_level)
+    configure_cache_dir(settings.audio_cache_dir)
 
     host = args.host or settings.web_host
     port = args.port or settings.web_port

@@ -1,3 +1,4 @@
+from datetime import UTC
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -433,11 +434,11 @@ def _private_update(chat_id: int, user_id: int, message_id: int, text: str):
     update.message.message_id = message_id
     update.message.text = text
     # پیام تازه؛ نگهبان سن پیام باید از این رد شود
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     update.callback_query = None  # آپدیت متنی کلیک دکمه نیست
-    update.message.date = datetime.now(timezone.utc)
-    update.effective_message.date = datetime.now(timezone.utc)
+    update.message.date = datetime.now(UTC)
+    update.effective_message.date = datetime.now(UTC)
     mock_bot = AsyncMock()
     mock_bot.username = "testbot"
     mock_bot.id = 9999
@@ -466,13 +467,13 @@ async def test_guard_access_blocks_unknown_user(sample_settings, memory_manager)
 
 @pytest.mark.asyncio
 async def test_drop_stale_update_rejects_old_message(sample_settings, memory_manager):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     from telegram.ext import ApplicationHandlerStop
 
     bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
     update, mock_bot = _private_update(chat_id=555, user_id=111, message_id=1, text="سلام")
-    update.message.date = datetime.now(timezone.utc) - timedelta(days=2)  # پیرتر از سقف ۲۴ ساعت
+    update.message.date = datetime.now(UTC) - timedelta(days=2)  # پیرتر از سقف ۲۴ ساعت
     update.effective_message.date = update.message.date
 
     with pytest.raises(ApplicationHandlerStop):
@@ -484,12 +485,12 @@ async def test_drop_stale_update_rejects_old_message(sample_settings, memory_man
 @pytest.mark.asyncio
 async def test_drop_stale_update_accepts_message_from_handover_gap(sample_settings, memory_manager):
     """پیام صفِ تعویض سالم رد نمی‌شود؛ سن آن نزدیک ۶۰ دقیقه است، سقف پیش‌فرض ۲۴ ساعت."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
     update, mock_bot = _private_update(chat_id=555, user_id=111, message_id=1, text="سلام")
     # ~۲۰ دقیقه خالی‌ماندن بین دو Job + ~۴۰ دقیقه setupِ اجرای بعدی
-    update.message.date = datetime.now(timezone.utc) - timedelta(seconds=3600)
+    update.message.date = datetime.now(UTC) - timedelta(seconds=3600)
     update.effective_message.date = update.message.date
 
     await bot._guard_access(update, MagicMock())  # نباید ApplicationHandlerStop بدهد
@@ -499,12 +500,12 @@ async def test_drop_stale_update_accepts_message_from_handover_gap(sample_settin
 
 @pytest.mark.asyncio
 async def test_drop_stale_update_disabled_with_zero(sample_settings, memory_manager):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     bot_settings = sample_settings.model_copy(update={"max_update_age_seconds": 0})
     bot = TelegramLLMBot(settings=bot_settings, memory=memory_manager)
     update, mock_bot = _private_update(chat_id=555, user_id=111, message_id=1, text="سلام")
-    update.message.date = datetime.now(timezone.utc) - timedelta(days=3)
+    update.message.date = datetime.now(UTC) - timedelta(days=3)
     update.effective_message.date = update.message.date
 
     await bot._guard_access(update, MagicMock())
@@ -515,11 +516,11 @@ async def test_drop_stale_update_disabled_with_zero(sample_settings, memory_mana
 @pytest.mark.asyncio
 async def test_drop_stale_update_keeps_message_from_long_outage(sample_settings, memory_manager):
     """فاصلهٔ واقعی بین دو ران تا حدود ۲۰ ساعت دیده شده؛ چنین پیامی نباید دور ریخته شود."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
     update, mock_bot = _private_update(chat_id=555, user_id=111, message_id=1, text="سلام")
-    update.message.date = datetime.now(timezone.utc) - timedelta(hours=20)
+    update.message.date = datetime.now(UTC) - timedelta(hours=20)
     update.effective_message.date = update.message.date
 
     await bot._guard_access(update, MagicMock())  # نباید ApplicationHandlerStop بدهد
@@ -530,12 +531,12 @@ async def test_drop_stale_update_keeps_message_from_long_outage(sample_settings,
 @pytest.mark.asyncio
 async def test_drop_stale_update_never_drops_button_click(sample_settings, memory_manager):
     """کلیک تازه روی دکمهٔ ساعتها-قدیمی نباید رد شود؛ نگهبان فقط پیام کهنه را رد می‌کند."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
     update, mock_bot = _private_update(chat_id=555, user_id=111, message_id=1, text="")
     # پیام همراه دکمه ساعتها قبل فرستاده شده، اما خودِ کلیک تازه است
-    update.effective_message.date = datetime.now(timezone.utc) - timedelta(days=2)
+    update.effective_message.date = datetime.now(UTC) - timedelta(days=2)
     update.callback_query = MagicMock()
     update.callback_query.data = "btn_joke"
 
@@ -953,7 +954,7 @@ async def test_cmd_joke_does_not_repeat_back_to_back(sample_settings, memory_man
         text = mock_bot.send_message.call_args[1]["text"]
         sent.append(next(j for j in JOKES if j in text))
     # هیچ دو جوک پیاپی نباید یکسان باشند
-    assert all(a != b for a, b in zip(sent, sent[1:]))
+    assert all(a != b for a, b in zip(sent, sent[1:], strict=False))
 
 
 @pytest.mark.asyncio

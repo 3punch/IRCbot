@@ -11,9 +11,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -22,19 +24,47 @@ log = logging.getLogger("bot.audio")
 DEFAULT_STT_MODEL = "small"
 DEFAULT_TTS_VOICE = "fa_IR-amir-medium"
 PIPER_REPO_ID = "rhasspy/piper-voices"
+DEFAULT_CACHE_DIR = "~/.cache/ircbot"
+# سقف کاراکتر ورودی TTS تا یک درخواست بزرگ CPU را برای دقایق اشغال نکند
+MAX_TTS_CHARS = 4096
 
 # مدل‌های بارگذاری‌شده تا هر بار از نو در رم بارگذاری نشوند
 _whisper_models: dict[str, Any] = {}
 _piper_voices: dict[str, Any] = {}
+# بارگذاری هم‌زمان مدل از دو نخ نباید مدل را دو بار در رم بسازد
+_whisper_lock = threading.Lock()
+_piper_lock = threading.Lock()
+# پوشهٔ کش تعیین‌شده از تنظیمات برنامه (اولویت بر متغیر محیطی)
+_configured_cache_dir: Path | None = None
 
 
 class AudioError(Exception):
     """خطای عملیات صوتی با پیام آمادهٔ نمایش به کاربر."""
 
 
+def configure_cache_dir(path: str | Path | None = None) -> Path | None:
+    """تعیین پوشهٔ کش مدل‌های صوتی از تنظیمات برنامه.
+
+    ``None`` یعنی بازگشت به رفتار پیش‌فرض (متغیر محیطی ``AUDIO_CACHE_DIR``).
+    مقدار ``.env`` فقط از این مسیر به ماژول صدا می‌رسد؛ پیش‌تر ``os.environ``
+    مستقیم خوانده می‌شد و مقدار داخل ``.env`` نادیده می‌ماند.
+    """
+    global _configured_cache_dir
+    if path is None:
+        _configured_cache_dir = None
+        return None
+    resolved = Path(path).expanduser()
+    resolved.mkdir(parents=True, exist_ok=True)
+    _configured_cache_dir = resolved
+    return resolved
+
+
 def _cache_dir() -> Path:
-    """پوشهٔ کش مدل‌های صوتی (قابل تنظیم با AUDIO_CACHE_DIR)."""
-    raw = os.environ.get("AUDIO_CACHE_DIR") or "~/.cache/ircbot"
+    """پوشهٔ کش مدل‌های صوتی (اولویت: تنظیمات برنامه، سپس AUDIO_CACHE_DIR)."""
+    if _configured_cache_dir is not None:
+        _configured_cache_dir.mkdir(parents=True, exist_ok=True)
+        return _configured_cache_dir
+    raw = os.environ.get("AUDIO_CACHE_DIR") or DEFAULT_CACHE_DIR
     path = Path(raw).expanduser()
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -69,23 +99,28 @@ def _get_whisper_model(model_name: str) -> Any:
     cached = _whisper_models.get(model_name)
     if cached is not None:
         return cached
-    try:
-        from faster_whisper import WhisperModel
-    except ImportError as exc:  # pragma: no cover - وابستگی نصب‌نشده
-        raise AudioError(
-            "کتابخانهٔ تبدیل گفتار به متن نصب نیست؛ requirements.txt را نصب کنید."
-        ) from exc
-    try:
-        model = WhisperModel(
-            model_name,
-            device="cpu",
-            compute_type="int8",
-            download_root=str(_cache_dir() / "whisper"),
-        )
-    except Exception as exc:
-        raise AudioError(f"بارگذاری مدل تبدیل گفتار ناموفق بود: {exc}") from exc
-    _whisper_models[model_name] = model
-    return model
+    with _whisper_lock:
+        # بررسی دوباره داخل قفل؛ ممکن است نخ دیگری هم‌زمان مدل را بارگذاری کرده باشد
+        cached = _whisper_models.get(model_name)
+        if cached is not None:
+            return cached
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError as exc:  # pragma: no cover - وابستگی نصب‌نشده
+            raise AudioError(
+                "کتابخانهٔ تبدیل گفتار به متن نصب نیست؛ requirements.txt را نصب کنید."
+            ) from exc
+        try:
+            model = WhisperModel(
+                model_name,
+                device="cpu",
+                compute_type="int8",
+                download_root=str(_cache_dir() / "whisper"),
+            )
+        except Exception as exc:
+            raise AudioError(f"بارگذاری مدل تبدیل گفتار ناموفق بود: {exc}") from exc
+        _whisper_models[model_name] = model
+        return model
 
 
 def _transcribe_sync(audio_bytes: bytes, language: str, model_name: str) -> str:
@@ -161,16 +196,20 @@ def _get_piper_voice(voice: str) -> Any:
     cached = _piper_voices.get(model_path)
     if cached is not None:
         return cached
-    try:
-        from piper_tts import PiperVoice
-    except ImportError as exc:  # pragma: no cover - وابستگی نصب‌نشده
-        raise AudioError("کتابخانهٔ ساخت گفتار نصب نیست؛ requirements.txt را نصب کنید.") from exc
-    try:
-        loaded = PiperVoice.load(model_path, config_path=config_path)
-    except Exception as exc:
-        raise AudioError(f"بارگذاری مدل گفتار ناموفق بود: {exc}") from exc
-    _piper_voices[model_path] = loaded
-    return loaded
+    with _piper_lock:
+        cached = _piper_voices.get(model_path)
+        if cached is not None:
+            return cached
+        try:
+            from piper_tts import PiperVoice
+        except ImportError as exc:  # pragma: no cover - وابستگی نصب‌نشده
+            raise AudioError("کتابخانهٔ ساخت گفتار نصب نیست؛ requirements.txt را نصب کنید.") from exc
+        try:
+            loaded = PiperVoice.load(model_path, config_path=config_path)
+        except Exception as exc:
+            raise AudioError(f"بارگذاری مدل گفتار ناموفق بود: {exc}") from exc
+        _piper_voices[model_path] = loaded
+        return loaded
 
 
 def _encode_ogg_opus(chunks: list[Any]) -> bytes:
@@ -181,12 +220,13 @@ def _encode_ogg_opus(chunks: list[Any]) -> bytes:
         raise AudioError("کتابخانهٔ صوتی نصب نیست؛ requirements.txt را نصب کنید.") from exc
 
     out = io.BytesIO()
-    container = av.open(out, mode="w", format="ogg")
-    stream = container.add_stream("libopus", rate=48000)
-    stream.layout = "mono"
-    stream.bit_rate = 32000
-    resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
+    container: Any = None
     try:
+        container = av.open(out, mode="w", format="ogg")
+        stream = container.add_stream("libopus", rate=48000)
+        stream.layout = "mono"
+        stream.bit_rate = 32000
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
         for chunk in chunks:
             frame = av.AudioFrame(format="s16", layout="mono", samples=len(chunk.audio_int16_array))
             frame.sample_rate = chunk.sample_rate
@@ -200,10 +240,16 @@ def _encode_ogg_opus(chunks: list[Any]) -> bytes:
         for packet in stream.encode(None):
             container.mux(packet)
         container.close()
+        container = None
     except AudioError:
         raise
     except Exception as exc:
         raise AudioError(f"تبدیل گفتار به ویس تلگرام ناموفق بود: {exc}") from exc
+    finally:
+        # در صورت خطا، container باز نماند و منابع آزاد شوند
+        if container is not None:
+            with contextlib.suppress(Exception):
+                container.close()
     return out.getvalue()
 
 
@@ -227,4 +273,6 @@ async def synthesize_speech(*, text: str, voice: str = DEFAULT_TTS_VOICE) -> byt
     text = text.strip()
     if not text:
         raise AudioError("متنی برای گفتار داده نشد.")
+    if len(text) > MAX_TTS_CHARS:
+        raise AudioError(f"متن برای گفتار نباید بیش از {MAX_TTS_CHARS} کاراکتر باشد.")
     return await asyncio.to_thread(_synthesize_sync, text, voice or DEFAULT_TTS_VOICE)

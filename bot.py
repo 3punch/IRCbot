@@ -10,6 +10,7 @@ import sys
 
 from telegram.error import InvalidToken
 
+from src.audio import configure_cache_dir
 from src.config import get_settings
 from src.logging_config import setup_logging
 from src.memory import MemoryManager
@@ -19,6 +20,7 @@ from src.telegram_bot import TelegramLLMBot
 def main() -> None:
     settings = get_settings()
     logger = setup_logging(settings.log_level)
+    configure_cache_dir(settings.audio_cache_dir)
 
     logger.info("=" * 60)
     logger.info("🚀 در حال راه‌اندازی ربات تلگرام هوش مصنوعی...")

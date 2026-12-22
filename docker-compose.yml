@@ -39,10 +39,15 @@ services:
       - .env
     environment:
       - OLLAMA_HOST=http://ollama:11434
+      - AUDIO_CACHE_DIR=/app/.cache/ircbot
     volumes:
+      # دادهٔ حافظهٔ گفتگوها (سازگار با مسیر ./.state نسخه‌های قبلی)
       - ./.state:/app/.state
+      # کش مدل‌های صوتی محلی تا با هر ری‌استارت دوباره دانلود نشوند
+      - audio_cache:/app/.cache/ircbot
     restart: unless-stopped
     command: python bot.py
 
 volumes:
   ollama_data:
+  audio_cache:

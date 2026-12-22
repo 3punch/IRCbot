@@ -5,11 +5,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
+import tempfile
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from src.moods import get_mood
@@ -22,7 +25,7 @@ log = logging.getLogger("bot.memory")
 class ChatMessage:
     role: str  # "system", "user", "assistant"
     content: str
-    timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 # سقف تعداد واقعیت‌های ماندگار هر گفتگو (جلوگیری از تورم پرامپت سیستم)
@@ -42,8 +45,8 @@ class ChatSession:
     mood_id: str = "none"
     # خلاصهٔ فشردهٔ گفتگوهای قدیمی (توسط خلاصه‌سازی خودکار پر می‌شود)
     summary: str = ""
-    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
-    updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    updated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 class MemoryManager:
@@ -98,32 +101,62 @@ class MemoryManager:
         for chat_id_str, sess_data in raw_data.items():
             # یک جلسه خراب نباید کل تاریخچه را از بین ببرد
             try:
+                if not isinstance(sess_data, dict):
+                    continue
                 chat_id = int(chat_id_str)
-                msgs = [
-                    ChatMessage(
-                        role=m.get("role", "user"),
-                        content=m.get("content", ""),
-                        timestamp=m.get("timestamp", ""),
-                    )
-                    for m in sess_data.get("messages", [])
-                ]
+                msgs: list[ChatMessage] = []
+                raw_messages = sess_data.get("messages")
+                if isinstance(raw_messages, list):
+                    for m in raw_messages:
+                        if not isinstance(m, dict):
+                            continue
+                        # فقط نقش‌های مجاز؛ جلوگیری از تزریق پیام سیستمی از فایل دستکاری‌شده
+                        role = m.get("role")
+                        content = m.get("content")
+                        if role not in ("user", "assistant") or not isinstance(content, str):
+                            continue
+                        timestamp = m.get("timestamp")
+                        msgs.append(
+                            ChatMessage(
+                                role=role,
+                                content=content,
+                                timestamp=timestamp if isinstance(timestamp, str) else "",
+                            )
+                        )
+                msgs = msgs[-(self.max_turns * 2) :]
                 raw_facts = sess_data.get("facts") or []
-                facts = (
-                    [f for f in raw_facts if isinstance(f, str) and f.strip()]
-                    if isinstance(raw_facts, list)
-                    else []
-                )
+                facts: list[str] = []
+                if isinstance(raw_facts, list):
+                    for item in raw_facts:
+                        if isinstance(item, str):
+                            fact = item.strip()
+                            if fact and fact not in facts:
+                                facts.append(fact)
+                        if len(facts) >= MAX_FACTS_PER_SESSION:
+                            break
+                persona_id = sess_data.get("persona_id", self.default_persona)
+                if not isinstance(persona_id, str) or persona_id not in PERSONAS:
+                    persona_id = self.default_persona
+                mood_id = sess_data.get("mood_id", "none")
+                mood_id = get_mood(mood_id if isinstance(mood_id, str) else "none").id
+                custom_prompt = sess_data.get("custom_system_prompt")
+                model_override = sess_data.get("model_override")
+                summary = sess_data.get("summary", "")
+                created_at = sess_data.get("created_at", "")
+                updated_at = sess_data.get("updated_at", "")
                 self._sessions[chat_id] = ChatSession(
                     chat_id=chat_id,
-                    persona_id=sess_data.get("persona_id", "general"),
-                    custom_system_prompt=sess_data.get("custom_system_prompt"),
-                    model_override=sess_data.get("model_override"),
+                    persona_id=persona_id,
+                    custom_system_prompt=(
+                        custom_prompt if isinstance(custom_prompt, str) else None
+                    ),
+                    model_override=model_override if isinstance(model_override, str) else None,
                     messages=msgs,
                     facts=facts,
-                    mood_id=sess_data.get("mood_id", "none"),
-                    summary=sess_data.get("summary", ""),
-                    created_at=sess_data.get("created_at", ""),
-                    updated_at=sess_data.get("updated_at", ""),
+                    mood_id=mood_id,
+                    summary=summary if isinstance(summary, str) else "",
+                    created_at=created_at if isinstance(created_at, str) else "",
+                    updated_at=updated_at if isinstance(updated_at, str) else "",
                 )
                 restored += 1
             except Exception as exc:
@@ -154,9 +187,17 @@ class MemoryManager:
         )
 
     def _save(self) -> None:
-        """ذخیره‌سازی تاریخچه‌ها روی دیسک به صورت امن."""
+        """ذخیره‌سازی تاریخچه‌ها روی دیسک به صورت امن و اتمیک.
+
+        فایل موقت یکتا در هر نوشتن ساخته می‌شود تا دو فرایند هم‌زمان (تلگرام و وب)
+        روی یک فایل موقت مشترک با هم تداخل نکنند. پوشه و فایل فقط برای کاربر
+        جاری قابل خواندن‌اند چون حافظهٔ گفتگو دادهٔ خصوصی است.
+        """
+        temp_name: str | None = None
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(self.state_dir, 0o700)
             self._evict_old_sessions()
             export_data = {}
             for chat_id, sess in self._sessions.items():
@@ -175,12 +216,28 @@ class MemoryManager:
                         for m in sess.messages[-(self.max_turns * 2) :]
                     ],
                 }
-            temp_file = self.file_path.with_suffix(".tmp")
-            with open(temp_file, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.state_dir,
+                prefix=".chat_memory-",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                temp_name = f.name
                 json.dump(export_data, f, ensure_ascii=False, indent=2)
-            temp_file.replace(self.file_path)
+                f.flush()
+                os.fsync(f.fileno())
+            with contextlib.suppress(OSError):
+                os.chmod(temp_name, 0o600)
+            Path(temp_name).replace(self.file_path)
+            temp_name = None
         except Exception as exc:
             log.warning("ذخیره حافظه روی دیسک با خطا مواجه شد: %s", exc)
+        finally:
+            if temp_name is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp_name)
 
     def get_or_create_session(self, chat_id: int) -> ChatSession:
         with self._lock:
@@ -192,7 +249,7 @@ class MemoryManager:
         with self._lock:
             session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
             session.messages.append(ChatMessage(role="user", content=content))
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            session.updated_at = datetime.now(UTC).isoformat()
             self._prune(session)
             self._save()
 
@@ -200,7 +257,7 @@ class MemoryManager:
         with self._lock:
             session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
             session.messages.append(ChatMessage(role="assistant", content=content))
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            session.updated_at = datetime.now(UTC).isoformat()
             self._prune(session)
             self._save()
 
@@ -215,7 +272,7 @@ class MemoryManager:
         with self._lock:
             if chat_id in self._sessions:
                 self._sessions[chat_id].messages.clear()
-                self._sessions[chat_id].updated_at = datetime.now(timezone.utc).isoformat()
+                self._sessions[chat_id].updated_at = datetime.now(UTC).isoformat()
                 self._save()
 
     def set_persona(self, chat_id: int, persona_id: str) -> None:
@@ -223,14 +280,14 @@ class MemoryManager:
             session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
             session.persona_id = persona_id
             session.custom_system_prompt = None
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            session.updated_at = datetime.now(UTC).isoformat()
             self._save()
 
     def set_custom_prompt(self, chat_id: int, prompt: str) -> None:
         with self._lock:
             session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
             session.custom_system_prompt = prompt
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            session.updated_at = datetime.now(UTC).isoformat()
             self._save()
 
     def set_mood(self, chat_id: int, mood_id: str) -> str:
@@ -239,7 +296,7 @@ class MemoryManager:
         with self._lock:
             session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
             session.mood_id = mood.id
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            session.updated_at = datetime.now(UTC).isoformat()
             self._save()
             return mood.id
 
@@ -253,7 +310,7 @@ class MemoryManager:
         with self._lock:
             session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
             session.summary = summary.strip()
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            session.updated_at = datetime.now(UTC).isoformat()
             self._save()
 
     def get_summary(self, chat_id: int) -> str:
@@ -277,7 +334,7 @@ class MemoryManager:
                 session.messages[:-keep_recent] if keep_recent > 0 else list(session.messages)
             )
             session.messages = session.messages[-keep_recent:] if keep_recent > 0 else []
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            session.updated_at = datetime.now(UTC).isoformat()
             self._save()
             return condensable
 
@@ -285,7 +342,7 @@ class MemoryManager:
         with self._lock:
             session = self._sessions.setdefault(chat_id, self._new_session(chat_id))
             session.model_override = model_name
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            session.updated_at = datetime.now(UTC).isoformat()
             self._save()
 
     def get_model(self, chat_id: int, default_model: str) -> str:
@@ -352,7 +409,7 @@ class MemoryManager:
                 removed += 1
 
             if removed:
-                session.updated_at = datetime.now(timezone.utc).isoformat()
+                session.updated_at = datetime.now(UTC).isoformat()
                 self._save()
             return removed
 
@@ -369,7 +426,7 @@ class MemoryManager:
             if session.messages[-1].role != "user":
                 return False
             session.messages.pop()
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            session.updated_at = datetime.now(UTC).isoformat()
             self._save()
             return True
 
@@ -385,7 +442,7 @@ class MemoryManager:
             if len(session.facts) >= MAX_FACTS_PER_SESSION:
                 return "full"
             session.facts.append(fact)
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            session.updated_at = datetime.now(UTC).isoformat()
             self._save()
             return "added"
 
@@ -406,7 +463,7 @@ class MemoryManager:
             if target is None:
                 return None
             session.facts.remove(target)
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            session.updated_at = datetime.now(UTC).isoformat()
             self._save()
             return target
 

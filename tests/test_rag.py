@@ -124,3 +124,11 @@ def test_reindex_after_new_documents():
     kb.add_text("پنگوئن‌ها هم حیوان جالبی هستند.", "حیوانات")
     second = kb.search("پنگوئن", k=1)
     assert second and second[0][0].source == "حیوانات"
+
+
+def test_max_chunks_caps_index_size():
+    kb = KnowledgeBase(chunk_size=200, max_chunks=2)
+    long_text = "پاراگراف بلند دربارهٔ پایتون. " * 40
+    assert kb.add_text(long_text, "جزوه") == 2
+    assert len(kb) == 2
+    assert kb.add_text("متن تازه‌تر.", "دیگر") == 0

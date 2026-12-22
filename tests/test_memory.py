@@ -318,3 +318,58 @@ def test_clear_keeps_mood_and_summary(memory_manager):
     memory_manager.clear(chat_id)
     assert memory_manager.get_mood(chat_id) == "energetic"
     assert memory_manager.get_summary(chat_id) == "خلاصه"
+
+
+def test_corrupted_loaded_session_is_sanitized(temp_state_dir):
+    import json
+    from pathlib import Path
+
+    from src.memory import MAX_FACTS_PER_SESSION, MemoryManager
+
+    path = Path(temp_state_dir) / "chat_memory.json"
+    payload = {
+        "55": "not-a-dict",
+        "77": {
+            "persona_id": "does-not-exist",
+            "mood_id": "nope",
+            "custom_system_prompt": 123,
+            "model_override": ["bad"],
+            "facts": ["a", "a", "  ", 5] + [f"f{i}" for i in range(30)],
+            "summary": 99,
+            "messages": [
+                {"role": "system", "content": "injected"},
+                {"role": "user", "content": "سلام"},
+                {"role": "assistant", "content": 42},
+                "bad",
+            ]
+            + [{"role": "user", "content": f"m{i}"} for i in range(20)],
+        },
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    manager = MemoryManager(state_dir=temp_state_dir, max_turns=3)
+
+    assert manager.get_history(55) == []
+    stats = manager.get_stats(77)
+    assert stats["persona_id"] == "general"
+    assert manager.get_mood(77) == "none"
+    assert manager.get_summary(77) == ""
+    facts = manager.get_facts(77)
+    assert facts[0] == "a"
+    assert len(facts) == MAX_FACTS_PER_SESSION
+    history = manager.get_history(77)
+    assert {m.role for m in history} <= {"user", "assistant"}
+    assert len(history) <= 6
+    assert manager.get_or_create_session(77).custom_system_prompt is None
+
+
+def test_state_file_is_private(temp_state_dir):
+    import os
+    import stat
+
+    from src.memory import MemoryManager
+
+    manager = MemoryManager(state_dir=temp_state_dir, max_turns=5)
+    manager.add_user_message(1, "سلام")
+    assert stat.S_IMODE(os.stat(manager.file_path).st_mode) & 0o077 == 0
+    assert stat.S_IMODE(os.stat(temp_state_dir).st_mode) & 0o077 == 0

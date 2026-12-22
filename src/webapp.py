@@ -55,7 +55,7 @@ _DEMO_GREETING = (
     "- 🧠 **حافظهٔ ماندگار:** کنار همین چت، واقعیت‌ها را ذخیره و حذف کن\n"
     "- 🎭 **۹ شخصیت:** از منوی کنار، سبک پاسخ را عوض کن\n"
     "- 📊 **آمار زنده:** مدل، سرعت توکن و وضعیت نشست‌ها\n\n"
-    "برای چت واقعی، `OLLAMA_HOST` را اجرا کن یا `API_KEY` بده — بقیه‌اش خودکار می‌شود!"
+    "برای چت واقعی، `OLLAMA_HOST` را اجرا کن — بقیه‌اش خودکار می‌شود!"
 )
 
 _DEMO_CODE = (
@@ -74,7 +74,7 @@ _DEMO_CODE = (
 _DEMO_DEFAULT = (
     "پیامت را گرفتم! 🎯 الان **حالت نمایشی** فعال است چون مدل زبانی در دسترس نیست.\n\n"
     "همین پیام واقعی به حافظهٔ ربات رفته و در پنل کنار می‌توانی مدیریتش کنی. "
-    "با روشن‌کردن Ollama (یا تنظیم `API_KEY`) دوباره بپرس تا پاسخ واقعی و هوشمند بگیری.\n\n"
+    "با روشن‌کردن Ollama دوباره بپرس تا پاسخ واقعی و هوشمند بگیری.\n\n"
     "تا آن موقع: شخصیت‌ها را عوض کن، `/remember` وب را تست کن، یا یک سؤال کدنویسی بپرس! 💡"
 )
 
@@ -159,9 +159,8 @@ def create_app(settings: Settings, memory: MemoryManager):
         return {
             "model": memory.get_model(WEB_CHAT_ID, settings.model_name),
             "vision_model": settings.vision_model,
-            "api_configured": bool(settings.api_key),
             "ollama_ok": cached_ok,
-            "demo_mode": cached_ok is False and not settings.api_key,
+            "demo_mode": cached_ok is False,
             "persona": {"id": persona.id, "name": persona.name, "icon": persona.icon},
             "stats": stats,
             "uptime_seconds": round(time.time() - app.state.started_at, 1),
@@ -325,18 +324,15 @@ def create_app(settings: Settings, memory: MemoryManager):
         text = str(payload.get("text") or "").strip()
         try:
             audio_bytes = await synthesize_speech(
-                api_key=settings.api_key,
-                api_base_url=settings.api_base_url,
                 text=text,
                 voice=settings.tts_voice,
-                model=settings.tts_model,
             )
         except AudioError as exc:
             raise HTTPException(status_code=424, detail=str(exc)) from exc
         except Exception as exc:
             log.warning("TTS وب ناموفق: %s", exc)
             raise HTTPException(status_code=502, detail="ساخت گفتار ناموفق بود.") from exc
-        return Response(content=audio_bytes, media_type="audio/mpeg")
+        return Response(content=audio_bytes, media_type="audio/ogg")
 
     @app.post("/api/stt", dependencies=[Depends(check_token)])
     async def stt(request: Request) -> dict:
@@ -344,13 +340,9 @@ def create_app(settings: Settings, memory: MemoryManager):
         audio_bytes = await request.body()
         if not audio_bytes:
             raise HTTPException(status_code=400, detail="بدنهٔ صوتی خالی است.")
-        filename = request.query_params.get("filename") or "voice.webm"
         try:
             text = await transcribe_audio(
-                api_key=settings.api_key,
-                api_base_url=settings.api_base_url,
                 audio_bytes=audio_bytes,
-                filename=filename,
                 model=settings.stt_model,
             )
         except AudioError as exc:
@@ -422,9 +414,6 @@ def create_app(settings: Settings, memory: MemoryManager):
                         transcript,
                         host=settings.ollama_host,
                         model=memory.get_model(WEB_CHAT_ID, settings.model_name),
-                        api_key=settings.api_key,
-                        api_base_url=settings.api_base_url,
-                        api_model=settings.api_model,
                         timeout=settings.llm_timeout,
                     )
 
@@ -453,9 +442,6 @@ def create_app(settings: Settings, memory: MemoryManager):
                     num_ctx=settings.num_ctx,
                     timeout=settings.llm_timeout,
                     keep_alive=settings.ollama_keep_alive,
-                    api_key=settings.api_key,
-                    api_base_url=settings.api_base_url,
-                    api_model=settings.api_model,
                     meta=meta,
                 ):
                     received.append(delta)

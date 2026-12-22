@@ -254,30 +254,35 @@ def test_chat_uses_rag_context_when_kb_populated(sample_settings, memory_manager
 
 
 # ============================================================ صدا در وب
-def test_tts_endpoint_requires_api_key(sample_settings, memory_manager):
+def test_tts_endpoint_returns_424_when_local_audio_unavailable(sample_settings, memory_manager):
+    from src.audio import AudioError
+
     client = _client(sample_settings, memory_manager)
-    response = client.post("/api/tts", json={"text": "سلام"})
-    # بدون API_KEY → AudioError → 424
+    with patch(
+        "src.webapp.synthesize_speech",
+        AsyncMock(side_effect=AudioError("ساخت گفتار ناموفق بود.")),
+    ):
+        response = client.post("/api/tts", json={"text": "سلام"})
     assert response.status_code == 424
 
 
 def test_tts_endpoint_returns_audio(sample_settings, memory_manager):
-    client = _client(sample_settings, memory_manager, api_key="sk-test")
-    with patch("src.webapp.synthesize_speech", AsyncMock(return_value=b"MP3")):
+    client = _client(sample_settings, memory_manager)
+    with patch("src.webapp.synthesize_speech", AsyncMock(return_value=b"OGG")):
         response = client.post("/api/tts", json={"text": "سلام"})
     assert response.status_code == 200
-    assert response.headers["content-type"] == "audio/mpeg"
-    assert response.content == b"MP3"
+    assert response.headers["content-type"] == "audio/ogg"
+    assert response.content == b"OGG"
 
 
 def test_stt_endpoint_rejects_empty_body(sample_settings, memory_manager):
-    client = _client(sample_settings, memory_manager, api_key="sk-test")
+    client = _client(sample_settings, memory_manager)
     response = client.post("/api/stt", content=b"")
     assert response.status_code == 400
 
 
 def test_stt_endpoint_returns_text(sample_settings, memory_manager):
-    client = _client(sample_settings, memory_manager, api_key="sk-test")
+    client = _client(sample_settings, memory_manager)
     with patch("src.webapp.transcribe_audio", AsyncMock(return_value="سلام از میکروفون")):
         response = client.post("/api/stt?filename=voice.webm", content=b"webm-bytes")
     assert response.status_code == 200

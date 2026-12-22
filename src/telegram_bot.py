@@ -216,6 +216,16 @@ def _retry_after_seconds(exc: RetryAfter) -> float:
     return seconds + RETRY_AFTER_MARGIN
 
 
+def _plain_text_for_speech(text: str) -> str:
+    """پاک‌کردن نشانه‌های Markdown از متن تا صوت طبیعی‌تر خوانده شود."""
+    cleaned = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+    cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"[*_#>~]+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:4096]
+
+
 class TelegramLLMBot:
     # فاصله بین ویرایش‌های پیش‌نمایش استریم (تلگرام محدودیت نرخ ویرایش پیام دارد)
     STREAM_EDIT_INTERVAL = 1.5
@@ -517,6 +527,7 @@ class TelegramLLMBot:
             "• حافظه مکالمه و پاسخ‌دهی پیوسته به گفتگوها\n"
             "• حافظهٔ ماندگار با `/remember`؛ چیزهایی که باید همیشه یادم بماند\n"
             "• تحلیل عکس و فایل 📸📎\n"
+            "• پاسخ صوتی محلی به پیام‌های صوتی 🎤🔊\n"
             "• پاسخ به سوالات علمی، برنامه‌نویسی، نگارش، تحلیل و ترجمه\n"
             "• پشتیبانی از مدل‌های استدلالی (مانند DeepSeek-R1 و Qwen 2.5)\n"
             "• تغییر سریع شخصیت یا مدل با دکمه‌های شیشه‌ای\n"
@@ -544,7 +555,7 @@ class TelegramLLMBot:
             "• `/mood` : حالت مزاج — لایهٔ لحن روی شخصیت (شاعرانه، فیلسوفانه، قصه‌گو…) 🎭\n"
             "• `/recall پرسش` : پرسیدن از پایگاه دانش (فایل‌های ایندکس‌شده) 📚\n"
             "• `/knowledge` : وضعیت پایگاه دانش؛ پاک‌سازی با `clear`\n"
-            "• `/tts متن` : خواندن متن به‌صورت پیام صوتی 🔊 (نیازمند API_KEY)\n"
+            "• `/tts متن` : خواندن متن به‌صورت پیام صوتی 🔊\n"
             "• `/joke` : یک جوک تازه و بی‌استرس! 😂\n"
             "• `/quiz` : مسابقهٔ دانش چهارگزینه‌ای با تایمر و جدول امتیاز 🧠\n"
             "  (`/quiz science` · `/quiz top` · `/quiz stop`)\n"
@@ -552,7 +563,7 @@ class TelegramLLMBot:
             "📎 یک فایل متنی (txt، md، py، json، csv و…) هم می‌توانید بفرستید تا \n"
             "دربارهٔ محتوایش پاسخ بدهم — خودکار برای `/recall` ایندکس می‌شود.\n"
             "📸 یا یک عکس بفرستید تا ببینم و توصیف کنم!\n"
-            "🎤 یا پیام صوتی بفرستید تا گوش کنم و جواب بدهم (نیازمند API_KEY).\n\n"
+            "🎤 یا پیام صوتی بفرستید تا گوش کنم و جواب بدهم.\n\n"
             "💡 **نکات کاربردی:**\n"
             "۱. ربات دارای حافظه است؛ یعنی می‌توانید به پیام‌های قبلی ارجاع دهید (مثال: «کد بالا را به پایتون بازنویسی کن»). نکته‌های مهم هم با `/remember` برای همیشه می‌مانند.\n"
             "۲. هر زمان که موضوع صحبت عوض شد، برای عملکرد بهتر از دستور `/new` استفاده کنید (حافظهٔ ماندگار پاک نمی‌شود).\n"
@@ -863,23 +874,19 @@ class TelegramLLMBot:
 
     # ---------------------------------------------------------------- متن به گفتار (/tts)
     async def cmd_tts(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """ساخت پیام صوتی از متن با سرویس TTS سازگار با OpenAI."""
+        """ساخت پیام صوتی از متن با مدل TTS محلی Piper."""
         chat = update.effective_chat
         if not context.args:
             await self._send_safe_message(
                 update,
-                "✍️ استفاده: `/tts سلام، حالت چطور است؟`\n"
-                "متن به‌صورت پیام صوتی ارسال می‌شود. (نیازمند API_KEY)",
+                "✍️ استفاده: `/tts سلام، حالت چطور است؟`\nمتن به‌صورت پیام صوتی ارسال می‌شود.",
             )
             return
         text = " ".join(context.args)
         try:
             audio_bytes = await synthesize_speech(
-                api_key=self.settings.api_key,
-                api_base_url=self.settings.api_base_url,
                 text=text,
                 voice=self.settings.tts_voice,
-                model=self.settings.tts_model,
             )
         except AudioError as exc:
             await self._send_safe_message(update, f"🔇 {exc}")
@@ -893,11 +900,9 @@ class TelegramLLMBot:
 
         is_group = chat.type in (constants.ChatType.GROUP, constants.ChatType.SUPERGROUP)
         try:
-            await context.bot.send_audio(
+            await context.bot.send_voice(
                 chat_id=chat.id,
-                audio=InputFile(io.BytesIO(audio_bytes), filename="ircbot-tts.mp3"),
-                title="IRCbot",
-                performer="IRCbot",
+                voice=InputFile(io.BytesIO(audio_bytes), filename="ircbot-tts.ogg"),
                 reply_to_message_id=update.message.message_id if is_group else None,
             )
         except Exception:
@@ -1476,10 +1481,7 @@ class TelegramLLMBot:
 
         try:
             text = await transcribe_audio(
-                api_key=self.settings.api_key,
-                api_base_url=self.settings.api_base_url,
                 audio_bytes=raw,
-                filename="voice.ogg",
                 model=self.settings.stt_model,
             )
         except AudioError as exc:
@@ -1500,6 +1502,7 @@ class TelegramLLMBot:
             user.id if user else None,
             f"🎤 (پیام صوتیِ پیاده‌سازی‌شده): {text}",
             is_group,
+            voice_reply=True,
         )
 
     # ---------------------------------------------------------------- دکمه‌های شیشه‌ای
@@ -1731,6 +1734,7 @@ class TelegramLLMBot:
         is_group: bool,
         images: list[str] | None = None,
         extra_context: str | None = None,
+        voice_reply: bool = False,
     ) -> None:
         """قفل چت و فرستادن متن (و در صورت وجود تصویر) به مدل."""
         # پیام‌های هم‌زمان یک چت پشت سر هم پردازش می‌شوند تا چند فراخوانی موازی مدل
@@ -1780,6 +1784,7 @@ class TelegramLLMBot:
                 is_group=is_group,
                 messages=messages,
                 active_model=active_model,
+                voice_reply=voice_reply,
             )
         finally:
             lock.release()
@@ -1918,6 +1923,7 @@ class TelegramLLMBot:
         is_group: bool,
         messages: list[dict[str, str]],
         active_model: str,
+        voice_reply: bool = False,
     ) -> None:
         """دریافت پاسخ مدل به صورت تکه‌تکه و ویرایش تدریجی یک پیام پیش‌نمایش."""
         bot = update.get_bot()
@@ -1985,9 +1991,6 @@ class TelegramLLMBot:
                 num_ctx=self.settings.num_ctx,
                 timeout=self.settings.llm_timeout,
                 keep_alive=self.settings.ollama_keep_alive,
-                api_key=self.settings.api_key,
-                api_base_url=self.settings.api_base_url,
-                api_model=self.settings.api_model,
                 meta=stream_meta,
                 max_continuations=self.settings.stream_max_continuations,
             )
@@ -2094,6 +2097,14 @@ class TelegramLLMBot:
                     full_reply += f"\n\n⚡ **حدود {tokens_per_sec:.1f} توکن بر ثانیه**"
 
             await self._finalize_reply(update, bot, chat_id, placeholder, is_group, full_reply)
+            if voice_reply:
+                # به پیام صوتی، پاسخ صوتی هم می‌فرستیم؛ خطای TTS نباید پاسخ متنی را خراب کند
+                await self._send_voice_reply(
+                    bot,
+                    chat_id,
+                    answer,
+                    reply_to_message_id=(update.message.message_id if is_group else None),
+                )
             await self._react(
                 update,
                 self._reaction_for_message(reaction_text, "success", chat_id=chat_id),
@@ -2143,6 +2154,41 @@ class TelegramLLMBot:
             typing_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await typing_task
+
+    async def _send_voice_reply(
+        self,
+        bot: Any,
+        chat_id: int,
+        text: str,
+        *,
+        reply_to_message_id: int | None = None,
+    ) -> bool:
+        """ساخت پیام صوتی از متن پاسخ و ارسالش؛ خطا فقط لاگ می‌شود."""
+        spoken = _plain_text_for_speech(text)
+        if not spoken:
+            return False
+        try:
+            audio_bytes = await synthesize_speech(
+                text=spoken,
+                voice=self.settings.tts_voice,
+            )
+        except AudioError as exc:
+            log.warning("ساخت پاسخ صوتی ناموفق بود: %s", exc)
+            return False
+        except Exception:
+            log.exception("ساخت پاسخ صوتی ناموفق بود.")
+            return False
+        try:
+            await self._call_with_retry(
+                bot.send_voice,
+                chat_id=chat_id,
+                voice=InputFile(io.BytesIO(audio_bytes), filename="ircbot-reply.ogg"),
+                reply_to_message_id=reply_to_message_id,
+            )
+        except Exception:
+            log.exception("ارسال پاسخ صوتی ناموفق بود.")
+            return False
+        return True
 
     async def _finalize_reply(
         self,
@@ -2276,9 +2322,6 @@ class TelegramLLMBot:
                     transcript,
                     host=self.settings.ollama_host,
                     model=self.memory.get_model(chat_id, self.settings.model_name),
-                    api_key=self.settings.api_key,
-                    api_base_url=self.settings.api_base_url,
-                    api_model=self.settings.api_model,
                     timeout=self.settings.llm_timeout,
                 )
 

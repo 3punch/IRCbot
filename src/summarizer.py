@@ -80,12 +80,9 @@ async def llm_summarize_with(
     *,
     host: str,
     model: str,
-    api_key: str = "",
-    api_base_url: str = "",
-    api_model: str = "",
     timeout: float | None = 0,
 ) -> str:
-    """خلاصه‌سازی با مدل زبانی (اول API ابری، بعد Ollama) از طریق chat_generate."""
+    """خلاصه‌سازی با مدل محلی Ollama از طریق chat_generate."""
     from src.llm import chat_generate
 
     prompt = (
@@ -100,9 +97,6 @@ async def llm_summarize_with(
         temperature=0.2,
         max_tokens=512,
         timeout=timeout,
-        api_key=api_key,
-        api_base_url=api_base_url,
-        api_model=api_model,
     )
     return answer.strip()
 

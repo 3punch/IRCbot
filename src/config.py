@@ -59,11 +59,6 @@ class Settings(BaseSettings):
     # داده شود (هر بار با سقف دوبرابر تا ۳۲۷۶۸). ۰ = خاموش؛ پیش‌فرض ۳ بار.
     stream_max_continuations: int = Field(default=3, ge=0, le=10, alias="STREAM_MAX_CONTINUATIONS")
 
-    # کلید اختیاری API ابری پرسرعت (مانند Groq یا OpenRouter برای سرعت زیر ثانیه)
-    api_key: str = Field(default="", alias="API_KEY")
-    api_base_url: str = Field(default="https://api.groq.com/openai/v1", alias="API_BASE_URL")
-    api_model: str = Field(default="llama-3.3-70b-versatile", alias="API_MODEL")
-
     # مدل بینایی (vision) برای تحلیل عکس‌ها؛ خالی = از مدل فعال استفاده می‌شود
     # (مدل باید از vision پشتیبانی کند، مانند llava یا qwen2.5-vl)
     vision_model: str = Field(default="", alias="VISION_MODEL")
@@ -147,11 +142,11 @@ class Settings(BaseSettings):
     quiz_round_seconds: int = Field(default=30, ge=10, le=180, alias="QUIZ_ROUND_SECONDS")
     quiz_questions: int = Field(default=5, ge=1, le=20, alias="QUIZ_QUESTIONS")
 
-    # [صدا] مدل‌های STT/TTS سازگار با OpenAI (نیازمند API_KEY)
-    stt_model: str = Field(default="whisper-1", alias="STT_MODEL")
-    tts_model: str = Field(default="tts-1", alias="TTS_MODEL")
-    # صدای TTS: alloy, echo, fable, onyx, nova, shimmer
-    tts_voice: str = Field(default="alloy", alias="TTS_VOICE")
+    # [صدا] STT/TTS کاملاً محلی (بدون API) — مدل‌ها در اولین استفاده دانلود می‌شوند
+    # مدل faster-whisper برای گفتار→متن (مثلاً tiny، base، small، medium)
+    stt_model: str = Field(default="small", alias="STT_MODEL")
+    # صدای Piper برای متن→گفتار؛ پیش‌فرض: صدای فارسی fa_IR-amir-medium
+    tts_voice: str = Field(default="fa_IR-amir-medium", alias="TTS_VOICE")
 
     @field_validator("ollama_host")
     @classmethod

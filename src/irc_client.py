@@ -509,9 +509,6 @@ class IRCClient:
                 num_ctx=self.settings.num_ctx,
                 timeout=self.settings.llm_timeout,
                 keep_alive=self.settings.ollama_keep_alive,
-                api_key=self.settings.api_key,
-                api_base_url=self.settings.api_base_url,
-                api_model=self.settings.api_model,
             )
             # تمیزکاری Markdown زائد/خراب مدل پیش از نمایش و ذخیره
             answer = tidy_markdown(answer)

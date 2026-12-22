@@ -764,7 +764,7 @@ async function speakText(text) {
   try {
     const res = await api("/api/tts", { method: "POST", body: JSON.stringify({ text: text.slice(0, 2000) }) });
     if (!res.ok) {
-      const detail = res.status === 424 ? "سرویس صوتی پیکربندی نشده (API_KEY لازم است)." : "ساخت گفتار ناموفق بود.";
+      const detail = res.status === 424 ? "سرویس صوتی محلی در دسترس نیست." : "ساخت گفتار ناموفق بود.";
       alert("🔇 " + detail);
       return;
     }
@@ -807,7 +807,7 @@ micBtn.addEventListener("click", async () => {
           if (data.text) inputEl.value = (inputEl.value ? inputEl.value + " " : "") + data.text;
           inputEl.focus();
         } else if (res.status === 424) {
-          alert("🎤 سرویس تبدیل گفتار پیکربندی نشده (API_KEY لازم است).");
+          alert("🎤 سرویس تبدیل گفتار محلی در دسترس نیست.");
         } else {
           alert("🎤 تبدیل گفتار ناموفق بود.");
         }
@@ -914,7 +914,7 @@ async function refreshStatus() {
   if (!res.ok) return;
   const s = await res.json();
   const pills = document.getElementById("status-pills");
-  const modelOk = s.ollama_ok || s.api_configured;
+  const modelOk = s.ollama_ok;
   pills.innerHTML = `
     <span class="pill ${modelOk ? "ok" : "warn"}"><span class="dot"></span>${modelOk ? "مدل متصل است" : "حالت نمایشی"}</span>
     <span class="pill accent" title="مدل فعال">🧠 ${escapeHtml(shortModel(s.model))}</span>

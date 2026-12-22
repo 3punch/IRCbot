@@ -1358,41 +1358,74 @@ async def test_cmd_mood_random_and_invalid(sample_settings, memory_manager):
 
 # ============================================================ صدا (/tts و پیام صوتی)
 @pytest.mark.asyncio
-async def test_cmd_tts_without_api_key_shows_hint(sample_settings, memory_manager):
+async def test_cmd_tts_without_args_shows_usage(sample_settings, memory_manager):
     bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
-    update, mock_bot = _private_update(chat_id=703, user_id=1, message_id=1, text="/tts سلام")
+    update, mock_bot = _private_update(chat_id=703, user_id=1, message_id=1, text="/tts")
     context = MagicMock()
-    context.args = ["سلام"]
+    context.args = []
 
     await bot.cmd_tts(update, context)
 
     sent = mock_bot.send_message.call_args[1]["text"]
-    assert "API_KEY" in sent
-    mock_bot.send_audio.assert_not_called()
+    assert "/tts" in sent
+    mock_bot.send_voice.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_cmd_tts_success_sends_audio(sample_settings, memory_manager):
+async def test_cmd_tts_success_sends_voice(sample_settings, memory_manager):
     from unittest.mock import patch
 
-    bot = TelegramLLMBot(
-        settings=sample_settings.model_copy(update={"api_key": "sk-test"}),
-        memory=memory_manager,
-    )
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
     update, mock_bot = _private_update(chat_id=704, user_id=1, message_id=1, text="/tts سلام")
     context = MagicMock()
     context.args = ["سلام"]
     context.bot = mock_bot
 
-    with patch("src.telegram_bot.synthesize_speech", AsyncMock(return_value=b"MP3")):
+    with patch("src.telegram_bot.synthesize_speech", AsyncMock(return_value=b"OGG")) as tts:
         await bot.cmd_tts(update, context)
 
-    mock_bot.send_audio.assert_called_once()
-    assert mock_bot.send_audio.call_args[1]["chat_id"] == 704
+    tts.assert_awaited_once()
+    assert tts.await_args.kwargs["text"] == "سلام"
+    mock_bot.send_voice.assert_called_once()
+    assert mock_bot.send_voice.call_args[1]["chat_id"] == 704
 
 
 @pytest.mark.asyncio
-async def test_handle_voice_without_api_key_shows_hint(sample_settings, memory_manager):
+async def test_handle_voice_replies_with_voice_note(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
+    update, mock_bot = _private_update(chat_id=711, user_id=1, message_id=1, text="")
+    update.message.voice.file_id = "voice-1"
+    telegram_file = MagicMock()
+    telegram_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"ogg"))
+    mock_bot.get_file = AsyncMock(return_value=telegram_file)
+    context = MagicMock()
+    context.bot = mock_bot
+
+    async def fake_stream(**kwargs):
+        yield "سلام! این **پاسخ صوتی** است."
+
+    with (
+        patch("src.telegram_bot.transcribe_audio", AsyncMock(return_value="سلام")),
+        patch("src.telegram_bot.stream_generate", side_effect=lambda *a, **k: fake_stream()),
+        patch("src.telegram_bot.synthesize_speech", AsyncMock(return_value=b"OGG")) as tts,
+    ):
+        await bot.handle_voice(update, context)
+
+    tts.assert_awaited_once()
+    # نشانه‌های Markdown نباید در متنی که خوانده می‌شود بمانند
+    assert "**" not in tts.await_args.kwargs["text"]
+    mock_bot.send_voice.assert_awaited_once()
+    assert mock_bot.send_voice.call_args[1]["chat_id"] == 711
+
+
+@pytest.mark.asyncio
+async def test_handle_voice_transcription_error_shows_hint(sample_settings, memory_manager):
+    from unittest.mock import patch
+
+    from src.audio import AudioError
+
     bot = TelegramLLMBot(settings=sample_settings, memory=memory_manager)
     update, mock_bot = _private_update(chat_id=705, user_id=1, message_id=1, text="")
     update.message.voice.file_id = "voice-1"
@@ -1403,11 +1436,15 @@ async def test_handle_voice_without_api_key_shows_hint(sample_settings, memory_m
     context = MagicMock()
     context.bot = mock_bot
 
-    await bot.handle_voice(update, context)
+    with patch(
+        "src.telegram_bot.transcribe_audio",
+        AsyncMock(side_effect=AudioError("خواندن فایل صوتی ممکن نبود.")),
+    ):
+        await bot.handle_voice(update, context)
 
     sent = mock_bot.send_message.call_args[1]["text"]
-    assert "API_KEY" in sent
-    # بدون API کلید نباید چیزی به مدل فرستاده شود
+    assert "خواندن فایل صوتی" in sent
+    # وقتی گفتار به متن تبدیل نشد نباید چیزی به مدل فرستاده شود
     assert memory_manager.get_history(705) == []
 
 

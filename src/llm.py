@@ -42,13 +42,6 @@ def _client_timeout(timeout: float | None, connect: float = 10.0) -> httpx.Timeo
     return httpx.Timeout(connect=connect, read=read, write=10.0, pool=10.0)
 
 
-def _api_timeout(timeout: float | None) -> float | None:
-    """مهلت خواندن API ابری؛ ۰ یا None یعنی بدون سقف، وگرنه حداکثر ۶۰ ثانیه."""
-    if not timeout or timeout <= 0:
-        return None
-    return min(float(timeout), 60.0)
-
-
 def _timeout_message(timeout: float | None) -> str:
     """متن خطای پایان مهلت مدل؛ در حالت بدون سقف، عدد ثانیه بی‌معناست."""
     if timeout and timeout > 0:
@@ -171,99 +164,18 @@ async def iter_ollama_deltas(
                     meta["eval_duration"] = eval_duration
 
 
-def _to_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """تبدیل پیام‌های سبک اولاما (کلید ``images``) به قالب vision استاندارد OpenAI."""
-    converted: list[dict[str, Any]] = []
-    for message in messages:
-        images = message.get("images")
-        content = message.get("content", "")
-        if isinstance(images, list) and images:
-            parts: list[dict[str, Any]] = [{"type": "text", "text": content}]
-            for image in images:
-                parts.append(
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{image}"},
-                    }
-                )
-            converted.append({"role": message["role"], "content": parts})
-        else:
-            converted.append({"role": message["role"], "content": content})
-    return converted
-
-
-async def iter_openai_sse_deltas(
-    lines: AsyncIterator[str], meta: dict[str, Any] | None = None
-) -> AsyncIterator[str]:
-    """استخراج تکه‌های متن از جریان SSE سازگار با OpenAI (مانند Groq و OpenRouter).
-
-    اگر ``meta`` داده شود، ``usage.completion_tokens`` تکهٔ پایانی جریان در آن
-    ذخیره می‌شود (وقتی درخواست ``stream_options.include_usage`` داشته باشد).
-    """
-    thinking_open = False
-    async for line in lines:
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        payload = line[len("data:") :].strip()
-        if not payload:
-            continue
-        if payload == "[DONE]":
-            # پایان رسمی جریان SSE؛ هر خط بعدی نادیده گرفته می‌شود
-            return
-        try:
-            data = json.loads(payload)
-        except json.JSONDecodeError:
-            log.debug("خط SSE نامعتبر در جریان API نادیده گرفته شد.")
-            continue
-        # ساختار غیرمنتظره (مثلاً JSON غیر از dictionary) جریان را متوقف نمی‌کند
-        if not isinstance(data, dict):
-            continue
-        usage = data.get("usage")
-        if meta is not None and isinstance(usage, dict):
-            completion_tokens = usage.get("completion_tokens")
-            if isinstance(completion_tokens, int):
-                meta["eval_count"] = completion_tokens
-        choices = data.get("choices") or []
-        if not choices or not isinstance(choices[0], dict):
-            continue
-        # دلیل پایان تولید در API ابری: stop = تمام‌شده، length = بریده‌شده با سقف توکن
-        if meta is not None:
-            finish_reason = choices[0].get("finish_reason")
-            if isinstance(finish_reason, str) and finish_reason:
-                meta["done_reason"] = finish_reason
-        delta_obj = choices[0].get("delta")
-        if not isinstance(delta_obj, dict):
-            continue
-        # مدل‌های استدلالی ابری، تفکر را در فیلد جداگانه می‌فرستند؛ همان بلوک
-        # <think> ساخته می‌شود تا نگهبان سکوتِ جریان، پاسخ را قطع نکند
-        reasoning = delta_obj.get("reasoning_content") or delta_obj.get("reasoning") or ""
-        if reasoning:
-            if not thinking_open:
-                yield _OPEN_THINK_TAG
-                thinking_open = True
-            yield reasoning
-        delta = delta_obj.get("content") or ""
-        if delta:
-            if thinking_open:
-                yield _CLOSE_THINK_TAG
-                thinking_open = False
-            yield delta
-
-
 async def _stream_chat(
     url: str,
     payload: dict[str, Any],
     parser: Callable[[AsyncIterator[str], dict[str, Any] | None], AsyncIterator[str]],
     *,
     timeout: float | None,
-    headers: dict[str, str] | None = None,
     missing_model: str = "",
     meta: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
     """درخواست جریانی به endpoint و تحویل تکه‌های متن با پارسر مربوطه."""
     async with httpx.AsyncClient(timeout=_client_timeout(timeout)) as client:
-        async with client.stream("POST", url, json=payload, headers=headers) as res:
+        async with client.stream("POST", url, json=payload) as res:
             if res.status_code == 404 and missing_model:
                 await res.aread()
                 raise OllamaModelNotFoundError(missing_model)
@@ -272,39 +184,6 @@ async def _stream_chat(
                 raise LLMError(f"پاسخ ناموفق (کد {res.status_code}): {body}")
             async for delta in parser(res.aiter_lines(), meta):
                 yield delta
-
-
-async def _stream_api(
-    base_url: str,
-    api_key: str,
-    model: str,
-    messages: list[dict[str, Any]],
-    *,
-    temperature: float,
-    max_tokens: int,
-    timeout: float | None,
-    meta: dict[str, Any] | None = None,
-) -> AsyncIterator[str]:
-    """جریان پاسخ از API ابری سازگار با OpenAI."""
-    payload = {
-        "model": model,
-        # پیام‌هایدارِ تصویر به قالب vision استاندارد OpenAI تبدیل می‌شوند
-        "messages": _to_openai_messages(messages),
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "stream": True,
-        # می‌خواهیم تکهٔ پایانی جریان شامل usage (شمار توکن‌ها) باشد
-        "stream_options": {"include_usage": True},
-    }
-    async for delta in _stream_chat(
-        f"{base_url.rstrip('/')}/chat/completions",
-        payload,
-        iter_openai_sse_deltas,
-        timeout=timeout,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        meta=meta,
-    ):
-        yield delta
 
 
 async def _stream_ollama(
@@ -378,18 +257,9 @@ async def stream_generate(
     num_ctx: int = 8192,
     timeout: float = 0,
     keep_alive: str = "2h",
-    api_key: str = "",
-    api_base_url: str = "",
-    api_model: str = "",
     meta: dict[str, Any] | None = None,
     max_continuations: int | None = None,
 ) -> AsyncIterator[str]:
-    target_api_model = api_model or "llama-3.3-70b-versatile"
-    target_base_url = api_base_url or "https://api.groq.com/openai/v1"
-    use_api = bool(api_key)
-    if use_api:
-        log.info("درخواست جریانی به API ابری پرسرعت (%s)...", target_api_model)
-
     received: list[str] = []
     current_messages = list(messages)
     current_max = max_tokens
@@ -398,51 +268,24 @@ async def stream_generate(
     else:
         continuations_left = max(0, min(int(max_continuations), 10))
     total_eval: int | None = None
-    started_any = False
 
     while True:
         round_meta: dict[str, Any] = {}
         round_deltas: list[str] = []
-        try:
-            if use_api:
-                async for delta in _stream_api(
-                    base_url=target_base_url,
-                    api_key=api_key,
-                    model=target_api_model,
-                    messages=current_messages,
-                    temperature=temperature,
-                    max_tokens=current_max,
-                    timeout=_api_timeout(timeout),
-                    meta=round_meta,
-                ):
-                    started_any = True
-                    round_deltas.append(delta)
-                    yield delta
-            else:
-                async for delta in _stream_ollama(
-                    host=host,
-                    model=model,
-                    messages=current_messages,
-                    temperature=temperature,
-                    top_p=top_p,
-                    max_tokens=current_max,
-                    num_ctx=num_ctx,
-                    timeout=timeout,
-                    keep_alive=keep_alive,
-                    meta=round_meta,
-                ):
-                    started_any = True
-                    round_deltas.append(delta)
-                    yield delta
-        except Exception as exc:
-            # انتقال به Ollama فقط وقتی مجاز است که هنوز هیچ تکه‌ای تحویل داده نشده باشد
-            if use_api and not started_any:
-                log.warning(
-                    "فراخوانی جریانی API ابری ناموفق بود (%s)؛ انتقال به Ollama محلی...", exc
-                )
-                use_api = False
-                continue
-            raise
+        async for delta in _stream_ollama(
+            host=host,
+            model=model,
+            messages=current_messages,
+            temperature=temperature,
+            top_p=top_p,
+            max_tokens=current_max,
+            num_ctx=num_ctx,
+            timeout=timeout,
+            keep_alive=keep_alive,
+            meta=round_meta,
+        ):
+            round_deltas.append(delta)
+            yield delta
 
         round_text = "".join(round_deltas)
         received.append(round_text)
@@ -534,42 +377,6 @@ def ollama_stats(result_data: dict[str, Any]) -> dict[str, Any]:
     return stats
 
 
-async def chat_generate_api(
-    base_url: str,
-    api_key: str,
-    model: str,
-    messages: list[dict[str, Any]],
-    *,
-    temperature: float = 0.4,
-    max_tokens: int = 2048,
-    timeout: float | None = 0,
-) -> tuple[str, str | None, dict[str, Any]]:
-    """ارسال ناهمگام به APIهای پرسرعت ابری (مانند Groq یا OpenRouter برای سرعت زیر ثانیه)."""
-    url = f"{base_url.rstrip('/')}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": model,
-        "messages": _to_openai_messages(messages),
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }
-    async with httpx.AsyncClient(timeout=_client_timeout(timeout)) as client:
-        res = await client.post(url, json=payload, headers=headers)
-        if res.status_code != 200:
-            raise LLMError(f"خطا در فراخوانی API ابری (کد {res.status_code}): {res.text}")
-        data = res.json()
-        # ساختار پاسخ باید دقیقاً طبق قرارداد OpenAI باشد؛ در غیر این صورت پیام روشن می‌دهیم
-        try:
-            raw_content = data["choices"][0]["message"]["content"] or ""
-        except (KeyError, IndexError, TypeError) as exc:
-            raise LLMError(f"پاسخ API ابری ساختار نامعتبر دارد: {exc}") from exc
-        thinking, final_answer = extract_thinking(raw_content)
-        return final_answer, thinking, {"source": "api", "model": model}
-
-
 async def chat_generate(
     host: str,
     model: str,
@@ -581,31 +388,10 @@ async def chat_generate(
     num_ctx: int = 8192,
     timeout: float | None = 0,
     keep_alive: str = "2h",
-    api_key: str = "",
-    api_base_url: str = "",
-    api_model: str = "",
 ) -> tuple[str, str | None, dict[str, Any]]:
     """
-    ارسال پیام‌ها به مدل و دریافت پاسخ به صورت ناهمگام (Async).
-    در صورت تنظیم API_KEY، ابتدا از API فوق سریع استفاده می‌شود و در صورت خطا به اولاما منتقل می‌شود.
+    ارسال پیام‌ها به مدل محلی Ollama و دریافت پاسخ به صورت ناهمگام (Async).
     """
-    if api_key:
-        try:
-            target_api_model = api_model or "llama-3.3-70b-versatile"
-            target_base_url = api_base_url or "https://api.groq.com/openai/v1"
-            log.info("ارسال درخواست به API ابری پرسرعت (%s)...", target_api_model)
-            return await chat_generate_api(
-                base_url=target_base_url,
-                api_key=api_key,
-                model=target_api_model,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                timeout=_api_timeout(timeout),
-            )
-        except Exception as exc:
-            log.warning("فراخوانی API ابری ناموفق بود (%s)؛ انتقال به Ollama محلی...", exc)
-
     url = f"{host}/api/chat"
     payload = {
         "model": model,

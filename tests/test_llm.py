@@ -15,7 +15,6 @@ from src.llm import (
     extract_thinking,
     get_available_models,
     iter_ollama_deltas,
-    iter_openai_sse_deltas,
     ollama_stats,
     stream_generate,
     strip_thinking_partial,
@@ -133,31 +132,6 @@ async def test_chat_generate_timeout():
             )
 
 
-@pytest.mark.asyncio
-async def test_chat_generate_api_success():
-    api_mock_data = {
-        "choices": [
-            {
-                "message": {
-                    "role": "assistant",
-                    "content": "پاسخ سریع با هوش ابری!",
-                }
-            }
-        ]
-    }
-    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
-        mock_post.return_value = httpx.Response(200, json=api_mock_data)
-        answer, thinking, stats = await chat_generate(
-            host="http://localhost:11434",
-            model="qwen2.5:14b",
-            messages=[{"role": "user", "content": "سلام"}],
-            api_key="gsk_test123",
-            api_model="llama-3.3-70b-versatile",
-        )
-        assert answer == "پاسخ سریع با هوش ابری!"
-        assert stats["source"] == "api"
-
-
 # ---------------------------------------------------------------- استریم
 
 
@@ -194,65 +168,6 @@ async def test_iter_ollama_deltas_parses_ndjson():
     ]
     deltas = [delta async for delta in iter_ollama_deltas(_as_lines(lines))]
     assert deltas == ["سلام", " دنیا"]
-
-
-@pytest.mark.asyncio
-async def test_iter_openai_sse_deltas_stops_at_done():
-    lines = [
-        'data: {"choices": [{"delta": {"content": "سلام"}}]}',
-        "data: [DONE]",
-        'data: {"choices": [{"delta": {"content": " دنیا"}}]}',
-    ]
-    deltas = [delta async for delta in iter_openai_sse_deltas(_as_lines(lines))]
-    assert deltas == ["سلام"]
-
-
-@pytest.mark.asyncio
-async def test_stream_generate_falls_back_to_ollama(monkeypatch):
-    async def failing_api(*args, **kwargs):
-        raise LLMError("api down")
-        yield ""  # pragma: no cover
-
-    async def fake_ollama(*args, **kwargs):
-        yield "از اولاما"
-
-    monkeypatch.setattr(llm_module, "_stream_api", failing_api)
-    monkeypatch.setattr(llm_module, "_stream_ollama", fake_ollama)
-
-    deltas = [
-        delta
-        async for delta in stream_generate(
-            host="http://localhost:11434",
-            model="qwen2.5:14b",
-            messages=[{"role": "user", "content": "سلام"}],
-            api_key="gsk_test123",
-        )
-    ]
-    assert deltas == ["از اولاما"]
-
-
-@pytest.mark.asyncio
-async def test_stream_generate_does_not_restart_after_partial_output(monkeypatch):
-    async def broken_api(*args, **kwargs):
-        yield "نیمه"
-        raise LLMError("قطع شد")
-
-    async def fake_ollama(*args, **kwargs):
-        yield "نباید اجرا شود"
-
-    monkeypatch.setattr(llm_module, "_stream_api", broken_api)
-    monkeypatch.setattr(llm_module, "_stream_ollama", fake_ollama)
-
-    with pytest.raises(LLMError):
-        [
-            delta
-            async for delta in stream_generate(
-                host="http://localhost:11434",
-                model="qwen2.5:14b",
-                messages=[{"role": "user", "content": "سلام"}],
-                api_key="gsk_test123",
-            )
-        ]
 
 
 def _patch_streaming_client(monkeypatch, handler) -> None:
@@ -325,19 +240,6 @@ async def test_iter_ollama_deltas_skips_non_dict_json():
     assert deltas == ["سلام"]
 
 
-@pytest.mark.asyncio
-async def test_iter_openai_sse_deltas_skips_malformed_choices():
-    lines = [
-        "data: [bad json",
-        "data: [1,2]",
-        'data: {"choices": "not-a-list"}',
-        'data: {"choices": [{"delta": null}]}',
-        'data: {"choices": [{"delta": {"content": "درود"}}]}',
-    ]
-    deltas = [delta async for delta in iter_openai_sse_deltas(_as_lines(lines))]
-    assert deltas == ["درود"]
-
-
 def test_ollama_stats_tolerates_null_fields():
     # اولاما در بعضی حالت‌ها فیلدهای آماری را null برمی‌گرداند؛ قبلاً TypeError می‌داد
     stats = ollama_stats({"total_duration": None, "prompt_eval_count": None, "eval_count": None})
@@ -374,23 +276,6 @@ async def test_chat_generate_with_null_stats_does_not_crash():
 
 
 @pytest.mark.asyncio
-async def test_chat_generate_api_malformed_response_raises_llm_error():
-    # ساختار غیرمنتظرهٔ پاسخ ابری باید LLMError روشن بدهد
-    # (خود chat_generate طبق طراحی به Ollama محلی برمی‌گردد)
-    from src.llm import chat_generate_api
-
-    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
-        mock_post.return_value = httpx.Response(200, json={"unexpected": "structure"})
-        with pytest.raises(LLMError):
-            await chat_generate_api(
-                base_url="https://api.example.com/v1",
-                api_key="gsk_test",
-                model="test-model",
-                messages=[{"role": "user", "content": "سلام"}],
-            )
-
-
-@pytest.mark.asyncio
 async def test_iter_ollama_deltas_captures_done_chunk_meta():
     lines = [
         '{"message": {"content": "سلام"}}',
@@ -400,19 +285,6 @@ async def test_iter_ollama_deltas_captures_done_chunk_meta():
     deltas = [d async for d in iter_ollama_deltas(_as_lines(lines), meta)]
     assert deltas == ["سلام"]
     assert meta == {"eval_count": 42, "eval_duration": 1_000_000_000}
-
-
-@pytest.mark.asyncio
-async def test_iter_openai_sse_deltas_captures_usage():
-    lines = [
-        'data: {"choices": [{"delta": {"content": "سلام"}}]}',
-        'data: {"choices": [], "usage": {"completion_tokens": 7}}',
-        "data: [DONE]",
-    ]
-    meta: dict = {}
-    deltas = [d async for d in iter_openai_sse_deltas(_as_lines(lines), meta)]
-    assert deltas == ["سلام"]
-    assert meta == {"eval_count": 7}
 
 
 @pytest.mark.asyncio
@@ -524,29 +396,6 @@ async def test_stream_generate_no_continuation_when_finished_naturally(monkeypat
     assert "".join(deltas) == "پاسخ کامل"
 
 
-def test_to_openai_messages_converts_ollama_style_images():
-    from src.llm import _to_openai_messages
-
-    messages = [
-        {"role": "system", "content": "پرامپت"},
-        {"role": "user", "content": "این چیه؟", "images": ["QUJD"]},
-    ]
-    converted = _to_openai_messages(messages)
-    assert converted[0] == {"role": "system", "content": "پرامپت"}
-    assert converted[1]["role"] == "user"
-    parts = converted[1]["content"]
-    assert parts[0] == {"type": "text", "text": "این چیه؟"}
-    assert parts[1]["type"] == "image_url"
-    assert parts[1]["image_url"]["url"] == "data:image/jpeg;base64,QUJD"
-
-
-def test_to_openai_messages_passes_text_through():
-    from src.llm import _to_openai_messages
-
-    messages = [{"role": "user", "content": "سلام"}]
-    assert _to_openai_messages(messages) == messages
-
-
 def test_client_timeout_zero_disables_read_deadline():
     """مقدار ۰ برای LLM_TIMEOUT یعنی پاسخ‌خوانی بدون سقف زمانی."""
     from src.llm import _client_timeout
@@ -588,16 +437,6 @@ async def test_chat_generate_client_timeout_matches_llm_timeout(
         assert read_value == expected_read
 
 
-def test_api_timeout_zero_leaves_cloud_calls_unbounded():
-    """با LLM_TIMEOUT=0 سقف ۶۰ ثانیه‌ای API ابری هم برداشته می‌شود."""
-    from src.llm import _api_timeout
-
-    assert _api_timeout(0) is None
-    assert _api_timeout(None) is None
-    assert _api_timeout(300) == 60.0
-    assert _api_timeout(15) == 15.0
-
-
 def test_default_timeouts_are_unlimited():
     """پیش‌فرض توابع مدل یعنی «بدون سقف زمانی»، نه یک عدد سخت‌کدشده."""
     import inspect
@@ -614,3 +453,22 @@ def test_timeout_message_avoids_zero_seconds():
 
     assert "0 ثانیه" not in _timeout_message(0)
     assert "30 ثانیه" in _timeout_message(30)
+
+
+@pytest.mark.asyncio
+async def test_stream_generate_propagates_error_after_partial_output(monkeypatch):
+    async def broken_ollama(*args, **kwargs):
+        yield "نیمه"
+        raise LLMError("قطع شد")
+
+    monkeypatch.setattr(llm_module, "_stream_ollama", broken_ollama)
+
+    with pytest.raises(LLMError):
+        [
+            delta
+            async for delta in stream_generate(
+                host="http://localhost:11434",
+                model="qwen2.5:14b",
+                messages=[{"role": "user", "content": "سلام"}],
+            )
+        ]

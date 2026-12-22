@@ -9,6 +9,10 @@ python-telegram-bot==21.4
 requests==2.32.3
 httpx==0.28.1
 
+# Local audio (STT: faster-whisper, TTS: Piper) — no external API
+faster-whisper==1.2.1
+piper-tts==1.9.2
+
 # Web Dashboard (chat in the browser + session management)
 fastapi==0.165.0
 uvicorn==0.55.0

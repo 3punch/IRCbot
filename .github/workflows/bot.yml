@@ -60,6 +60,9 @@ jobs:
       MAX_HISTORY_TURNS: "15"
       BOT_RUN_MINUTES: "315"      # هر ران حداکثر ۵ ساعت و ۱۵ دقیقه کار می‌کند
       BOT_JOB_MINUTES: "325"      # کل عمر ناظر از شروع ربات: ۵ ساعت و ۲۵ دقیقه (setup جدا حساب می‌شود)
+      # مدل‌های محلی صدا (بدون API)؛ قابل تنظیم از Settings → Variables
+      STT_MODEL: ${{ vars.STT_MODEL || 'small' }}
+      TTS_VOICE: ${{ vars.TTS_VOICE || 'fa_IR-amir-medium' }}
 
     steps:
       - name: Record job start time
@@ -99,6 +102,14 @@ jobs:
           restore-keys: |
             ${{ steps.model_key.outputs.key }}-
             ollama-
+
+      - name: Restore local audio models from cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ircbot
+          key: audio-models-${{ vars.STT_MODEL || 'small' }}-${{ vars.TTS_VOICE || 'fa_IR-amir-medium' }}-v1
+          restore-keys: |
+            audio-models-
 
       - name: Install Ollama
         continue-on-error: true
@@ -167,9 +178,6 @@ jobs:
       - name: Run Telegram Bot 24/7
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          API_KEY: ${{ secrets.GROQ_API_KEY || secrets.API_KEY || '' }}
-          API_MODEL: ${{ vars.API_MODEL || 'llama-3.3-70b-versatile' }}
-          API_BASE_URL: ${{ vars.API_BASE_URL || 'https://api.groq.com/openai/v1' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           CHECK_UPDATES: "1"

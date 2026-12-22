@@ -1,120 +1,230 @@
-"""صدا — تبدیل گفتار به متن (STT) و متن به گفتار (TTS).
+"""صدا — تبدیل گفتار به متن (STT) و متن به گفتار (TTS)، کاملاً محلی و بدون API.
 
-از APIهای سازگار با OpenAI استفاده می‌کند (مثل خود OpenAI یا سرورهای محلی
-سازگار با آن). برای STT endpoint ``/audio/transcriptions`` و برای TTS endpoint
-``/audio/speech``. توجه: برخی سرویس‌دهنده‌ها مثل Groq این مسیرها را پشتیبانی نمی‌کنند؛
-برای صوت باید ``API_BASE_URL`` به سرویسِ پشتیبانی‌کننده اشاره کند.
+- STT با ``faster-whisper`` روی CPU؛ مدل در اولین استفاده از Hugging Face دانلود
+  و در پوشهٔ کش محلی (``AUDIO_CACHE_DIR``) نگه داشته می‌شود.
+- TTS با ``piper-tts`` و صداهای فارسی مخزن ``rhasspy/piper-voices``؛ خروجی
+  OGG/Opus است تا به‌صورت ویس تلگرام فرستاده شود.
 
-بدون ``API_KEY`` یا در صورت خطای سرویس، خطای ``AudioError`` با پیامِ
-راهنمای فارسی بالا می‌آید تا ربات بتواند مؤدانه پاسخ بدهد.
+هر خطا به ``AudioError`` با پیام آمادهٔ نمایش فارسی تبدیل می‌شود.
 """
 
 from __future__ import annotations
 
+import asyncio
+import io
 import logging
-
-import httpx
+import os
+from pathlib import Path
+from typing import Any
 
 log = logging.getLogger("bot.audio")
 
-# نام مدل‌های پیش‌فرض (قابل تنظیم با متغیرهای محیطی)
-DEFAULT_STT_MODEL = "whisper-1"
-DEFAULT_TTS_MODEL = "tts-1"
-DEFAULT_TTS_VOICE = "alloy"
+DEFAULT_STT_MODEL = "small"
+DEFAULT_TTS_VOICE = "fa_IR-amir-medium"
+PIPER_REPO_ID = "rhasspy/piper-voices"
+
+# مدل‌های بارگذاری‌شده تا هر بار از نو در رم بارگذاری نشوند
+_whisper_models: dict[str, Any] = {}
+_piper_voices: dict[str, Any] = {}
 
 
 class AudioError(Exception):
     """خطای عملیات صوتی با پیام آمادهٔ نمایش به کاربر."""
 
 
-def _normalize_base(api_base_url: str) -> str:
-    """حذف اسلش انتهایی برای الحاق امن مسیر."""
-    return (api_base_url or "").rstrip("/")
+def _cache_dir() -> Path:
+    """پوشهٔ کش مدل‌های صوتی (قابل تنظیم با AUDIO_CACHE_DIR)."""
+    raw = os.environ.get("AUDIO_CACHE_DIR") or "~/.cache/ircbot"
+    path = Path(raw).expanduser()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
-def _audio_timeout(timeout: float | None) -> httpx.Timeout:
-    """مهلت سرویس صوتی؛ ۰ یا None یعنی خواندن پاسخ بدون سقف زمانی.
-
-    اتصال و ارسال درخواست محدود می‌مانند تا آپلودِ معلق گفتگو را قفل نکند.
-    """
-    read = float(timeout) if timeout and timeout > 0 else None
-    return httpx.Timeout(connect=60.0, read=read, write=60.0, pool=60.0)
-
-
-async def transcribe_audio(
-    *,
-    api_key: str,
-    api_base_url: str = "",
-    audio_bytes: bytes,
-    filename: str = "voice.ogg",
-    language: str = "",
-    model: str = DEFAULT_STT_MODEL,
-    timeout: float | None = 0,
-) -> str:
-    """ارسال فایل صوتی به سرویس transcription و بازگرداندن متن پیاده‌سازی‌شده."""
-    if not api_key:
-        raise AudioError(
-            "برای تبدیل گفتار به متن، API_KEY تنظیم نشده است. "
-            "یک API کلیدِ سازگار با OpenAI در .env بگذارید."
-        )
-    base = _normalize_base(api_base_url) or "https://api.openai.com/v1"
-    data = {"model": model}
-    if language:
-        data["language"] = language
+def _decode_audio(audio_bytes: bytes) -> Any:
+    """رمزگشایی فایل صوتی (ogg، webm، mp3 و…) به آرایهٔ float32 مونو ۱۶ کیلوهرتز."""
     try:
-        async with httpx.AsyncClient(timeout=_audio_timeout(timeout)) as client:
-            response = await client.post(
-                f"{base}/audio/transcriptions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                files={"file": (filename, audio_bytes)},
-                data=data,
-            )
-    except httpx.HTTPError as exc:
-        raise AudioError(f"ارتباط با سرویس تبدیل گفتار ناموفق بود: {exc}") from exc
-    if response.status_code != 200:
-        raise AudioError(f"سرویس تبدیل گفتار خطا داد (کد {response.status_code}).")
+        import av
+        import numpy as np
+    except ImportError as exc:  # pragma: no cover - وابستگی نصب‌نشده
+        raise AudioError("کتابخانه‌های صوتی نصب نیستند؛ requirements.txt را نصب کنید.") from exc
+
+    resampler = av.AudioResampler(format="flt", layout="mono", rate=16000)
+    samples: list[Any] = []
     try:
-        text = (response.json().get("text") or "").strip()
+        with av.open(io.BytesIO(audio_bytes)) as container:
+            for frame in container.decode(audio=0):
+                for resampled in resampler.resample(frame):
+                    samples.append(resampled.to_ndarray()[0])
+            for resampled in resampler.resample(None):
+                samples.append(resampled.to_ndarray()[0])
     except Exception as exc:
-        raise AudioError("پاسخ سرویس تبدیل گفتار قابل پردازش نیست.") from exc
+        raise AudioError("خواندن فایل صوتی ممکن نبود؛ فایل صوتی معتبر بفرستید.") from exc
+    if not samples:
+        raise AudioError("هیچ گفتاری در فایل پیدا نشد؛ دوباره تلاش کنید.")
+    return np.concatenate(samples).astype(np.float32)
+
+
+def _get_whisper_model(model_name: str) -> Any:
+    """بارگذاری (یا خواندن از کش) مدل تبدیل گفتار به متن."""
+    cached = _whisper_models.get(model_name)
+    if cached is not None:
+        return cached
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:  # pragma: no cover - وابستگی نصب‌نشده
+        raise AudioError(
+            "کتابخانهٔ تبدیل گفتار به متن نصب نیست؛ requirements.txt را نصب کنید."
+        ) from exc
+    try:
+        model = WhisperModel(
+            model_name,
+            device="cpu",
+            compute_type="int8",
+            download_root=str(_cache_dir() / "whisper"),
+        )
+    except Exception as exc:
+        raise AudioError(f"بارگذاری مدل تبدیل گفتار ناموفق بود: {exc}") from exc
+    _whisper_models[model_name] = model
+    return model
+
+
+def _transcribe_sync(audio_bytes: bytes, language: str, model_name: str) -> str:
+    audio = _decode_audio(audio_bytes)
+    whisper = _get_whisper_model(model_name or DEFAULT_STT_MODEL)
+    try:
+        segments, _info = whisper.transcribe(audio, language=language or None)
+        text = " ".join(seg.text.strip() for seg in segments).strip()
+    except Exception as exc:
+        raise AudioError(f"تبدیل گفتار به متن ناموفق بود: {exc}") from exc
     if not text:
         raise AudioError("هیچ گفتاری در فایل پیدا نشد؛ دوباره تلاش کنید.")
     log.info("گفتار به متن تبدیل شد (%d کاراکتر).", len(text))
     return text
 
 
-async def synthesize_speech(
+async def transcribe_audio(
     *,
-    api_key: str,
-    api_base_url: str = "",
-    text: str,
-    voice: str = DEFAULT_TTS_VOICE,
-    model: str = DEFAULT_TTS_MODEL,
-    timeout: float | None = 0,
-) -> bytes:
-    """ساخت فایل صوتی MP3 از متن با سرویس speech."""
-    if not api_key:
+    audio_bytes: bytes,
+    language: str = "",
+    model: str = DEFAULT_STT_MODEL,
+) -> str:
+    """تبدیل فایل صوتی به متن با مدل محلی Whisper."""
+    if not audio_bytes:
+        raise AudioError("فایل صوتی خالی است.")
+    return await asyncio.to_thread(
+        _transcribe_sync, audio_bytes, language, model or DEFAULT_STT_MODEL
+    )
+
+
+def _resolve_voice_path(voice: str) -> tuple[str, str]:
+    """مسیر مدل onnx و کانفیگ صدای Piper؛ نام صدا در صورت نبود، از HF دانلود می‌شود."""
+    local = Path(voice).expanduser()
+    if local.suffix == ".onnx":
+        if not local.exists() or not Path(f"{local}.json").exists():
+            raise AudioError(f"فایل صدای TTS پیدا نشد: {voice}")
+        return str(local), f"{local}.json"
+
+    voice_name = voice.strip() or DEFAULT_TTS_VOICE
+    # نام‌گذاری صداهای Piper: fa_IR-amir-medium → fa/fa_IR/amir/medium/fa_IR-amir-medium.onnx
+    parts = voice_name.split("-")
+    if len(parts) != 3 or "_" not in parts[0]:
+        raise AudioError(f"نام صدای TTS نامعتبر است: {voice_name}")
+    lang_region, speaker, quality = parts
+    lang = lang_region.split("_", 1)[0]
+    rel_dir = f"{lang}/{lang_region}/{speaker}/{quality}"
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError as exc:  # pragma: no cover - وابستگی نصب‌نشده
         raise AudioError(
-            "برای ساخت گفتار (TTS)، API_KEY تنظیم نشده است. "
-            "یک API کلیدِ سازگار با OpenAI در .env بگذارید."
+            "کتابخانهٔ دریافت مدل صوتی نصب نیست؛ requirements.txt را نصب کنید."
+        ) from exc
+    cache_dir = str(_cache_dir() / "piper")
+    try:
+        model_path = hf_hub_download(
+            repo_id=PIPER_REPO_ID,
+            filename=f"{rel_dir}/{voice_name}.onnx",
+            cache_dir=cache_dir,
         )
+        config_path = hf_hub_download(
+            repo_id=PIPER_REPO_ID,
+            filename=f"{rel_dir}/{voice_name}.onnx.json",
+            cache_dir=cache_dir,
+        )
+    except Exception as exc:
+        raise AudioError(f"دریافت مدل صدای محلی ناموفق بود: {exc}") from exc
+    return model_path, config_path
+
+
+def _get_piper_voice(voice: str) -> Any:
+    """بارگذاری (یا خواندن از کش) مدل صدای Piper."""
+    model_path, config_path = _resolve_voice_path(voice)
+    cached = _piper_voices.get(model_path)
+    if cached is not None:
+        return cached
+    try:
+        from piper_tts import PiperVoice
+    except ImportError as exc:  # pragma: no cover - وابستگی نصب‌نشده
+        raise AudioError("کتابخانهٔ ساخت گفتار نصب نیست؛ requirements.txt را نصب کنید.") from exc
+    try:
+        loaded = PiperVoice.load(model_path, config_path=config_path)
+    except Exception as exc:
+        raise AudioError(f"بارگذاری مدل گفتار ناموفق بود: {exc}") from exc
+    _piper_voices[model_path] = loaded
+    return loaded
+
+
+def _encode_ogg_opus(chunks: list[Any]) -> bytes:
+    """تبدیل تکه‌های صوتی Piper (PCM 16 بیتی) به OGG/Opus برای ویس تلگرام."""
+    try:
+        import av
+    except ImportError as exc:  # pragma: no cover - وابستگی نصب‌نشده
+        raise AudioError("کتابخانهٔ صوتی نصب نیست؛ requirements.txt را نصب کنید.") from exc
+
+    out = io.BytesIO()
+    container = av.open(out, mode="w", format="ogg")
+    stream = container.add_stream("libopus", rate=48000)
+    stream.layout = "mono"
+    stream.bit_rate = 32000
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
+    try:
+        for chunk in chunks:
+            frame = av.AudioFrame(format="s16", layout="mono", samples=len(chunk.audio_int16_array))
+            frame.sample_rate = chunk.sample_rate
+            frame.planes[0].update(chunk.audio_int16_bytes)
+            for resampled in resampler.resample(frame):
+                for packet in stream.encode(resampled):
+                    container.mux(packet)
+        for resampled in resampler.resample(None):
+            for packet in stream.encode(resampled):
+                container.mux(packet)
+        for packet in stream.encode(None):
+            container.mux(packet)
+        container.close()
+    except AudioError:
+        raise
+    except Exception as exc:
+        raise AudioError(f"تبدیل گفتار به ویس تلگرام ناموفق بود: {exc}") from exc
+    return out.getvalue()
+
+
+def _synthesize_sync(text: str, voice: str) -> bytes:
+    piper_voice = _get_piper_voice(voice)
+    try:
+        chunks = list(piper_voice.synthesize(text))
+    except Exception as exc:
+        raise AudioError(f"ساخت گفتار ناموفق بود: {exc}") from exc
+    if not chunks:
+        raise AudioError("ساخت گفتار خالی بود.")
+    data = _encode_ogg_opus(chunks)
+    if not data:
+        raise AudioError("ساخت گفتار خالی بود.")
+    log.info("گفتار ساخته شد (%d بایت).", len(data))
+    return data
+
+
+async def synthesize_speech(*, text: str, voice: str = DEFAULT_TTS_VOICE) -> bytes:
+    """ساخت ویس OGG/Opus از متن با مدل محلی Piper."""
     text = text.strip()
     if not text:
         raise AudioError("متنی برای گفتار داده نشد.")
-    base = _normalize_base(api_base_url) or "https://api.openai.com/v1"
-    try:
-        async with httpx.AsyncClient(timeout=_audio_timeout(timeout)) as client:
-            response = await client.post(
-                f"{base}/audio/speech",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={"model": model, "input": text, "voice": voice},
-            )
-    except httpx.HTTPError as exc:
-        raise AudioError(f"ارتباط با سرویس ساخت گفتار ناموفق بود: {exc}") from exc
-    if response.status_code != 200:
-        raise AudioError(f"سرویس ساخت گفتار خطا داد (کد {response.status_code}).")
-    audio = response.content
-    if not audio:
-        raise AudioError("سرویس گفتار خالی برگرداند.")
-    log.info("گفتار ساخته شد (%d بایت).", len(audio))
-    return audio
+    return await asyncio.to_thread(_synthesize_sync, text, voice or DEFAULT_TTS_VOICE)
